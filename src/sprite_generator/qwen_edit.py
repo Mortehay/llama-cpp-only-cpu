@@ -824,7 +824,10 @@ def denoise_only(image, embeds: dict, seed: int = 0, steps: int | None = None,
         logger.info("Using model CPU offload (needs ~10 GiB free host RAM)")
         pipe.enable_model_cpu_offload()
     else:
-        _place(pipe, transformer)
+        # GGUF_FILE, not a per-job quant: this is the /api/edit path, where the
+        # quant is chosen with QWEN_EDIT_GGUF_FILE. Same ceiling applies - a
+        # Q6_K pointed at from the env OOMs here for the identical reason.
+        _place(pipe, transformer, _offload_needed(GGUF_FILE))
 
     # The VAE decodes in tiles, so its peak is set by tile size rather than by
     # image size. Cheap insurance on a card this full.
@@ -972,15 +975,73 @@ GROUP_OFFLOAD = os.environ.get("QWEN_GROUP_OFFLOAD", "0").strip().lower() in (
     "1", "true", "yes")
 GROUP_OFFLOAD_BLOCKS = int(os.environ.get("QWEN_GROUP_OFFLOAD_BLOCKS", "4"))
 
+# THE LARGEST TRANSFORMER THAT FITS RESIDENT ON THIS CARD, IN FILE BYTES.
+#
+# A QUANT THAT NEEDS OFFLOAD MUST NOT DEPEND ON AN ENV VAR BEING SET. That was
+# the bug: `quant` became a per-job field so a caller could ask for Q6_K, while
+# the flag Q6_K requires stayed a module constant read from the worker's
+# environment - which nothing on the job path sets. All three q6_k sheet jobs
+# on 2026-11-03 died ~3 min into turnaround-denoise with "CUDA driver error:
+# device not ready / Failed to create GPU mapping" inside
+# diffusers/quantizers/gguf, on a card that read 11,786 MiB free when quiet.
+# `engines.QUANTS["q6_k"]` even DECLARED `needs_offload: True` - nothing read
+# it. The placement decision has to be derived from the file, in one place, or
+# it is a decision four call sites can forget.
+#
+# The ceiling is read off what has actually been run here, not computed:
+#   Q2_K    7.33 GB  resident, fine (the box default)
+#   Q3_K_S  9.22 GB  resident, fine - measured 806 MiB headroom over a sheet
+#   Q3_K_M  9.69 GB  OOMs mid-denoise, ~24 MiB short
+#   Q6_K   16.85 GB  cannot load resident at all
+# So the boundary sits between 9.22 and 9.69 GB and the default splits them.
+# Note this makes Q3_K_M loadable for the first time - it was never "a broken
+# quant", it was 24 MiB over a line nothing was checking.
+RESIDENT_CEILING_BYTES = int(os.environ.get(
+    "QWEN_RESIDENT_CEILING_BYTES", "9400000000"))
 
-def _place(pipe, transformer) -> None:
+
+def _offload_needed(name: str | None) -> bool:
+    """Is this weight file too big to sit resident on the card?
+
+    Answered from the file on disk, because that is the one fact that is true
+    whoever chose the quant - a job field, an env var or the module default.
+
+    UNKNOWABLE MEANS NO. A bare name is a Hub reference resolved inside the
+    cache and is not stat-able here; returning False keeps the historical
+    behaviour for it, and the only quants that need offload are the big ones
+    opted into by absolute path, which do exist on disk. Guessing True instead
+    would silently make the default path 1.57x slower for nothing.
+    """
+    want = name or GGUF_FILE
+    if not want or not os.path.isabs(want):
+        return False
+    try:
+        size = os.path.getsize(want)
+    except OSError:
+        return False
+    if size > RESIDENT_CEILING_BYTES:
+        logger.info("%s is %.2f GiB, over the %.2f GiB resident ceiling - "
+                    "placing it with group offload",
+                    os.path.basename(want), size / 1024 ** 3,
+                    RESIDENT_CEILING_BYTES / 1024 ** 3)
+        return True
+    return False
+
+
+def _place(pipe, transformer, offload: bool | None = None) -> None:
     """Put the pipeline where it runs: resident, or streaming from host RAM.
 
     The offload is applied to the TRANSFORMER and the VAE is placed
     separately, because `pipe.to(cuda)` after a group-offload hook would drag
     the whole transformer back onto the card and undo it.
+
+    `offload` is a ONE-WAY override, like `LIGHTNING_ENABLED`: a quant that
+    cannot fit forces streaming on, and QWEN_GROUP_OFFLOAD can still turn it
+    on globally for an experiment, but neither can turn it OFF for a file that
+    does not fit. The alternative is a 3-minute load ending in a driver error,
+    which is strictly worse than being slow.
     """
-    if GROUP_OFFLOAD:
+    if GROUP_OFFLOAD or offload:
         logger.info("Group offload: streaming the transformer in blocks of "
                     "%d from host RAM", GROUP_OFFLOAD_BLOCKS)
         transformer.enable_group_offload(
@@ -1163,7 +1224,7 @@ def denoise_cells(cells: list, embeds: dict, seed: int = 0,
     if adapters:
         pipe.set_adapters(adapters, adapter_weights=weights)
 
-    _place(pipe, transformer)
+    _place(pipe, transformer, _offload_needed(want_gguf))
     try:
         pipe.vae.enable_tiling()
         pipe.vae.enable_slicing()

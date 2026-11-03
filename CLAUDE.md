@@ -558,8 +558,40 @@ fragment of it.
   Quality verdict in the editor-quant section below.
 - **It is wired into both `denoise_cells` and `denoise_only`** (`_place`), so
   a quant chosen with `QWEN_EDIT_GGUF_FILE` loads on the sheet path AND on
-  `/api/edit`. Without the flag a 15.70 GiB file OOMs on load, and that
-  failure reads like a broken quant rather than a missing flag.
+  `/api/edit`.
+- **THE FLAG IS NO LONGER REQUIRED, AND REQUIRING IT WAS A BUG**
+  (fixed 2026-11-03). `_place` now derives the decision from the FILE, via
+  `qwen_edit._offload_needed`: anything over `RESIDENT_CEILING_BYTES`
+  (9.4 GB, i.e. 8.75 GiB) streams whether or not `QWEN_GROUP_OFFLOAD` is set.
+  It is a ONE-WAY override - the env var can still force streaming on for an
+  experiment, neither it nor a caller can force it OFF for a file that does
+  not fit.
+  - Why: `quant` became a per-job field so something2 could pick Q6_K over
+    HTTP, while the flag Q6_K needs stayed a module constant read from the
+    worker's environment - **which nothing on the job path sets**. All three
+    q6_k sheet jobs on 2026-11-03 died ~3 min into `turnaround-denoise` with
+    `CUDA driver error: device not ready / Failed to create GPU mapping`
+    inside `diffusers/quantizers/gguf`, on a card measuring **11,786 MiB
+    free when quiet**. `engines.QUANTS["q6_k"]` *declared*
+    `needs_offload: True` the whole time and **nothing read it** - the same
+    two-places-no-sync shape as the trigger words.
+  - **That error is NOT the WSL2 residency wedge and NOT a second tenant.**
+    Read the quant's file size first. A 3-minute failure is the time to read
+    16.8 GB off disk, not a driver fault.
+  - The ceiling is measured, not computed: Q2_K 7.33 GB resident fine,
+    Q3_K_S 9.22 GB resident fine, Q3_K_M 9.69 GB OOMs by ~24 MiB, Q6_K
+    16.85 GB hopeless. So **Q3_K_M is now loadable for the first time** - it
+    was never a broken quant, it was 24 MiB over a line nothing checked.
+  - A bare Hub name is not stat-able and returns False (resident), which
+    keeps the default path unchanged. Do not "improve" that to default True:
+    it would make every default sheet 1.57x slower for nothing.
+  - Verified end to end, not just unit-tested: `turnaround-denoise` at
+    q6_k/6 steps/CFG 1 produced a clean `dir_e` - 10.7 GiB free after
+    placement, 10.9 GiB at the end, `head_lean` +0.0438 (east, and ABOVE
+    `LEAN_MIN` so `facing` is active), no top cut, **145 s/cell** plus ~167 s
+    of one-time load. `scripts/test-offload-placement.py` carries the drift
+    guard that asserts the `engines.QUANTS` declarations still agree with the
+    rule.
 - **It is NOT CPU compute, and the brain's trick does not transfer.**
   Group offload keeps weights in host RAM and streams them to the card; every
   multiply still happens on the GPU. `--n-cpu-moe` works for the brain
@@ -580,8 +612,10 @@ fragment of it.
   fully resident at that moment.
 
 **The editor quant — three have been measured and Q2_K is still the default**
-- **Q6_K ran a full sheet and is NOT adopted** (2026-10-24, needs
-  `QWEN_GROUP_OFFLOAD=1`; it is 15.70 GiB). Against the Q2_K baseline
+- **Q6_K ran a full sheet and is NOT adopted** (2026-10-24; it is 15.70 GiB
+  and places itself with offload automatically since 2026-11-03 - the
+  `QWEN_GROUP_OFFLOAD=1` this entry used to demand is no longer needed).
+  Against the Q2_K baseline
   `2ff8af36`, same concept and seed, 210 cells, **post-redraw**: flagged
   27 → **31**, identity 22 → **10**, facing 8 → **21**, close_up 3 → 3,
   border 1 → 0, build 3h07 → **6h51**, `sheet_scale` 0.089844 → **0.092184**.

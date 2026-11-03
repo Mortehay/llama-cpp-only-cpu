@@ -586,12 +586,23 @@ repo = "unsloth/Qwen-Image-Edit-2511-GGUF"
 file = "qwen-image-edit-2511-Q6_K.gguf"
 dest = "image-gguf/transformers"
 bytes = 16852417120
-used_by = ["qwen_edit.GGUF_FILE via QWEN_EDIT_GGUF_FILE (opt-in, needs QWEN_GROUP_OFFLOAD=1)"]
+used_by = [
+  "qwen_edit.GGUF_FILE via QWEN_EDIT_GGUF_FILE (opt-in)",
+  "JobSpec.quant = 'q6_k' via engines.QUANTS (per-job, over HTTP)",
+]
 why = """
 An editor quant measured through a FULL sheet and deliberately NOT adopted.
-15.70 GiB - more than the card has - so it exists only because
-`QWEN_GROUP_OFFLOAD=1` streams the transformer from host RAM. Without that
-flag it cannot load at all.
+15.70 GiB - more than the card has - so it runs only by streaming the
+transformer from host RAM in blocks. Since 2026-11-03 that placement is
+AUTOMATIC: `qwen_edit._place` reads the file's size and offloads anything over
+`RESIDENT_CEILING_BYTES`, so no environment variable is required and a job may
+select this quant over HTTP.
+
+It used to require `QWEN_GROUP_OFFLOAD=1`, and depending on an env var is what
+broke it: `quant` became a per-job field while the flag stayed a module
+constant nothing on the job path set, so three q6_k sheet jobs died ~3 min
+into turnaround-denoise with "CUDA driver error: device not ready" on an
+otherwise idle card.
 
 A 48-cell subset gate (`scripts/quant-ab.py`) said it won, and a full 7-action
 sheet against the Q2_K baseline 2ff8af36 - same concept, same seed, 210 cells
@@ -644,14 +655,17 @@ Nothing breaks: the default is still Q2_K from the cache repo. You lose the
 opt-in path only.
 """
 notes = """
-Needs TWO environment variables, and the absolute path:
+Two ways in, and NEITHER needs an offload flag any more:
 
+  quant = "q6_k"                      # per-job, over HTTP - the normal route
   QWEN_EDIT_GGUF_FILE=/models/image-gguf/transformers/qwen-image-edit-2511-Q6_K.gguf
-  QWEN_GROUP_OFFLOAD=1
 
-A bare filename goes to the Hub and fails offline - see the q3ks notes. And
-without QWEN_GROUP_OFFLOAD the file is 15.70 GiB against a 12 GB card, so it
-OOMs on load; that failure reads like a broken quant and is a missing flag.
+The env route still needs the ABSOLUTE path: a bare filename goes to the Hub
+and fails offline - see the q3ks notes. `QWEN_GROUP_OFFLOAD=1` is no longer
+required for either route and is now only an experiment switch, because
+`_place` sizes the file itself. It cannot be used to turn offload OFF for this
+quant; a 15.70 GiB file against a 12 GB card gets streamed regardless, which
+is the only way it loads at all.
 
 Fetching this by hand cost a day's confusion twice over, both self-inflicted
 and both now tripwires in CLAUDE.md: a dropped `docker exec` leaves the
