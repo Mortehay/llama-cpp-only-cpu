@@ -151,6 +151,63 @@ the west rows keep facing correctly and the lanes stay comparable.
   builds; the solo worker queued the duplicate and rebuilt the whole sheet.
   That was a defect in the **current** lane, found while scoping this one.
 
+## VERDICT: do not use this lane. Three failure modes, one scalar
+
+**Stopped 2026-11-03** after the second real sheet. The lane runs, is gated and
+provenance-tracked, and should stay selectable as experimental — but it is
+**not usable for production rows**, and the remaining work is research rather
+than a fix.
+
+`denoise` is the whole problem and it has no good value:
+
+| denoise | background | facing | identity / props / pose |
+|---|---|---|---|
+| 0.75 | clean white | **frontal — does not turn at all** | holds |
+| 1.00 | needs the prompt suffix | **seed-dependent coin flip** | sword vanishes, limbs render as solid black silhouettes, pose text ignored |
+
+At 0.75 the source latent survives, so whatever the concept had is kept — the
+white background *and* its frontal pose. At 1.0 the sampler is free to turn the
+figure and equally free to ignore everything else.
+
+**Facing at 1.0 is seed-dependent.** One smoke render came back a correct
+east-facing profile and was reported here as settled; the next job at identical
+settings and a different seed came back facing **west**. One sample stated as a
+property — the same error this file already records twice.
+
+**Per-row denoise is the obvious next idea and was declined.** It would at best
+repair the frontal rows while leaving profile facing unreliable, because the
+unreliability is present at 1.0 regardless of row — and each attempt costs a
+GPU cycle on a lane that is **slower than diffusers even when it works**
+(~235 s/cell against ~175).
+
+### Why the QA passed all of it — and the earlier explanation was wrong
+
+Measured with the box's own facing metric:
+
+| render | `head_lean` |
+|---|---|
+| diffusers `e` (known east) | +0.0343 |
+| diffusers `w` (known west) | −0.1185 |
+| HQ `e`, all three runs | +0.013 … +0.030 |
+
+`LEAN_MIN` is **0.04**, so every HQ render sits below the threshold at which
+`facing` judges anything. **The check was dormant, not fooled.** An earlier
+note here blamed reference cancellation (the `figure_ratio` blindness); that is
+a real failure mode in this box but it is *not* what happened. Dormancy is.
+
+Consequence: **no metric in this box can adjudicate HQ facing.** What caught
+all three defects was something2 comparing HQ rows side by side against the
+diffusers lane — the only instrument in play that is neither reference-relative
+nor below its own threshold.
+
+### The open question, if it is ever revisited
+
+Why does the diffusers lane get `e` right consistently while this graph does
+not, given the identical camera prompt (`<sks> right side … exact side profile,
+one eye visible`), the same LoRA at the same scale, the same model, steps and
+CFG? That difference is real and unexplained. It is research, and funding it is
+the owner's call.
+
 ## Verified end to end (2026-11-03, job `4307f240`)
 
 A deliberately small job — one action, two directions, two frames — run by
