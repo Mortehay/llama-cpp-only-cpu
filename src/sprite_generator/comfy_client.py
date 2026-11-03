@@ -59,6 +59,22 @@ LATENT_NODE = os.environ.get("COMFYUI_HQ_LATENT_NODE", "EmptySD3LatentImage")
 LATENT_FROM_SOURCE = os.environ.get(
     "COMFYUI_HQ_LATENT_FROM", "source").strip().lower() != "empty"
 
+# AT 1.0 THE INPUT LATENT IS DISCARDED, which is why switching the latent node
+# from EmptySD3LatentImage to VAEEncode changed nothing: with denoise=1.0 the
+# sampler replaces whatever it was given with pure noise, so the source could
+# only ever reach the model as reference CONDITIONING, never as a starting
+# point - and the model duly invented scenery around the character. Proved by
+# the two renders coming back byte-identical at the same seed.
+#
+# Below 1.0 the source latent survives in proportion, which is what makes this
+# an edit of a white-background figure rather than a generation. Too low and a
+# camera rotation cannot happen at all; this is the dial between those.
+# 0.75 MEASURED. At 1.0 the background came back as a painted scene with a
+# horizon on every render; at 0.75 it is clean white, full body, sword intact -
+# keyable, which is the gate this lane had to pass. It also got FASTER (335 ->
+# 235 s/cell), because a partial denoise runs fewer effective steps.
+DENOISE = float(os.environ.get("COMFYUI_HQ_DENOISE", "0.75"))
+
 
 class ComfyError(RuntimeError):
     """A render could not be produced. Always names what went wrong."""
@@ -191,7 +207,7 @@ def build_graph(image_name: str, prompt: str, *, negative: str, seed: int,
                                "latent_image": ["latent", 0],
                                "seed": int(seed), "steps": int(steps),
                                "cfg": float(cfg), "sampler_name": SAMPLER,
-                               "scheduler": SCHEDULER, "denoise": 1.0}}
+                               "scheduler": SCHEDULER, "denoise": DENOISE}}
     g["decode"] = {"class_type": "VAEDecode",
                    "inputs": {"samples": ["sampler", 0], "vae": ["vae", 0]}}
     g["save"] = {"class_type": "SaveImage",
