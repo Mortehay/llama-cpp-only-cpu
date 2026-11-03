@@ -3501,7 +3501,9 @@ def build_sheet_job(self, job_id: str):
                               *(["--steps", str(spec["steps"])]
                                 if spec.get("steps") else []),
                               *(["--cfg", str(spec["cfg"])]
-                                if spec.get("cfg") else [])],
+                                if spec.get("cfg") else []),
+                              *(["--quant", str(spec["quant"])]
+                                if spec.get("quant") else [])],
         "actions-encode": ["--actions", ",".join(spec.get("actions", ["walk"])),
                            "--frames", str(spec.get("frames", 4))],
         "compose": [sheet_path, "--cell", cell, "--colors", str(colors)],

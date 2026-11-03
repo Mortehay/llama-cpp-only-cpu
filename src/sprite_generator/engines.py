@@ -76,6 +76,71 @@ HQ_NEGATIVE = os.environ.get(
     "watermark, frame, border")
 
 
+# THE QUANTS A JOB MAY ASK FOR, BY NAME.
+#
+# A NAME, not a path. A caller handing over an arbitrary file path would be
+# choosing what this box loads off disk, and "the model is a request field" is
+# only safe while the set of answers is fixed here. Each entry says where the
+# file lives for BOTH lanes, because the two resolve it differently: diffusers
+# takes an absolute path (a bare name goes to the Hub and fails offline with a
+# message that reads like a missing download), ComfyUI takes a name relative
+# to its models/unet directory.
+#
+# `measured` is what this quant has actually been run at on this card, so a
+# caller can see why a choice costs what it costs rather than discovering it
+# from a progress bar.
+QUANTS = {
+    "q2_k": {
+        "diffusers": "qwen-image-edit-2511-Q2_K.gguf",
+        "comfyui": "gguf/qwen-image-edit-2511-Q2_K.gguf",
+        "precision": "Q2_K",
+        "measured": "~30 s/cell at 4 steps, CFG 1 - the box default, 3h07 "
+                    "for a 210-cell sheet",
+    },
+    "q3_k_s": {
+        "diffusers": "/models/image-gguf/transformers/"
+                     "qwen-image-edit-2511-Q3_K_S.gguf",
+        "comfyui": "gguf/qwen-image-edit-2511-Q3_K_S.gguf",
+        "precision": "Q3_K_S",
+        "measured": "sharper at 512 px but no better at 48x64; a full sheet "
+                    "measured WORSE overall (27 -> 45 flagged)",
+    },
+    "q6_k": {
+        "diffusers": "/models/image-gguf/transformers/"
+                     "qwen-image-edit-2511-Q6_K.gguf",
+        "comfyui": "gguf/qwen-image-edit-2511-Q6_K.gguf",
+        "precision": "Q6_K",
+        "measured": "~175 s/cell at 6 steps CFG 4 on diffusers, ~196 s on "
+                    "ComfyUI; halves identity failures (22 -> 10)",
+        # Needs block offload on a 12 GB card - the file is 15.70 GiB and
+        # OOMs on load without it, which reads like a broken quant rather
+        # than a missing flag.
+        "needs_offload": True,
+    },
+    "fp8": {
+        "comfyui": "qwen_image_edit_2511_fp8mixed.safetensors",
+        "precision": "fp8mixed",
+        "measured": "NOT VIABLE on this card: sm_86 has no FP8 tensor cores, "
+                    "so ComfyUI logs 'manual cast' and dequantises every "
+                    "weight per step. No cell finished in 30 minutes.",
+    },
+}
+
+# The quant used when a job does not ask. None means "whatever the engine's
+# env is configured for", which is how every sheet before this field was built.
+DEFAULT_QUANT = None
+
+
+def quant_file(name: str, engine: str) -> str | None:
+    """The weight file for this quant on this engine, or None if unsupported.
+
+    fp8 has no diffusers entry on purpose: that lane loads GGUF through
+    `GGUFQuantizationConfig` and has no path for an fp8 safetensors.
+    """
+    spec = QUANTS.get(name) or {}
+    return spec.get("comfyui" if engine == "comfyui-hq" else "diffusers")
+
+
 def comfy_reachable() -> tuple[bool, str]:
     """Is the ComfyUI server answering? Returns (ok, detail)."""
     try:

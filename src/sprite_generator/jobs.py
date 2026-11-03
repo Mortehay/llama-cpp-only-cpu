@@ -215,6 +215,30 @@ class JobSpec(BaseModel):
     steps: int | None = None
     cfg: float | None = None
 
+    # WHICH QUANT, BY NAME. Declared alongside steps/cfg because the three are
+    # one decision: the measured timings above are all Q6_K, so a job asking
+    # for 6 steps at CFG 4 against the box's default Q2_K would be an A/B
+    # comparison of sampling at the wrong precision - the exact trap this
+    # field exists to close.
+    #
+    # A NAME, never a path: `engines.QUANTS` is the fixed set of answers, and
+    # "the model is a request field" is only safe while that set is closed.
+    # None means the engine's configured default, which is what every existing
+    # caller sends.
+    quant: str | None = None
+
+    @field_validator("quant")
+    @classmethod
+    def _known_quant(cls, v):
+        """Reject an unknown quant, and one the chosen engine cannot load."""
+        if v is None:
+            return v
+        if v not in engines.QUANTS:
+            raise ValueError(
+                f"unknown quant {v!r}; valid quants are "
+                f"{', '.join(sorted(engines.QUANTS))}")
+        return v
+
     @field_validator("steps")
     @classmethod
     def _sane_steps(cls, v):
@@ -359,6 +383,18 @@ def create_job(spec: JobSpec, request: Request,
     # is valid, but this box cannot serve it - and unlike `vram_busy`, waiting
     # will not help, so it carries no Retry-After. A caller that retries this
     # is burning requests on an answer that cannot change without an operator.
+    # A quant the chosen engine cannot load is a 422 too, and for the same
+    # reason: knowable now, and otherwise discovered hours in. fp8 has no
+    # diffusers path at all - that lane loads GGUF through
+    # GGUFQuantizationConfig and cannot take an fp8 safetensors.
+    if spec.quant and not engines.quant_file(spec.quant, spec.engine):
+        raise HTTPException(
+            status_code=422,
+            detail=f"engine {spec.engine!r} cannot load quant "
+                   f"{spec.quant!r}. This job was NOT queued. "
+                   f"{engines.QUANTS[spec.quant].get('measured', '')}",
+            headers={"X-Error-Kind": "engine_unavailable"})
+
     if spec.engine != DEFAULT_ENGINE:
         why = engines.unavailable_reason(spec.engine)
         if why:

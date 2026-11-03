@@ -54,6 +54,10 @@ SCHEDULER = os.environ.get("COMFYUI_HQ_SCHEDULER", "simple")
 # uses, and the one Qwen-Image was trained in.
 WEIGHT_DTYPE = os.environ.get("COMFYUI_HQ_WEIGHT_DTYPE", "default")
 LATENT_NODE = os.environ.get("COMFYUI_HQ_LATENT_NODE", "EmptySD3LatentImage")
+# Default ON: the sheet path is an EDIT of an existing character, and starting
+# the sampler from noise is what made it generate scenery instead.
+LATENT_FROM_SOURCE = os.environ.get(
+    "COMFYUI_HQ_LATENT_FROM", "source").strip().lower() != "empty"
 
 
 class ComfyError(RuntimeError):
@@ -158,9 +162,29 @@ def build_graph(image_name: str, prompt: str, *, negative: str, seed: int,
     g["neg"] = {"class_type": "TextEncodeQwenImageEditPlus",
                 "inputs": {"clip": ["clip", 0], "prompt": negative,
                            "vae": ["vae", 0], "image1": ["src", 0]}}
-    g["latent"] = {"class_type": LATENT_NODE,
-                   "inputs": {"width": width, "height": height,
-                              "batch_size": 1}}
+    # THE SAMPLER STARTS FROM THE SOURCE IMAGE, NOT FROM NOISE.
+    #
+    # This began as EmptySD3LatentImage and that was the bug behind the
+    # scene-with-a-horizon backgrounds: an empty latent is pure noise, with
+    # the source present only as reference conditioning, so the model
+    # GENERATES a picture of the character rather than EDITING the one it was
+    # given - and invents an environment to put him in. The diffusers lane
+    # produces clean white backgrounds from the same model, prompt, seed and
+    # CFG because its pipeline prepares latents from the input image.
+    #
+    # VAEEncode makes this an edit. It also fixes the output size for free:
+    # the latent inherits the source's dimensions rather than needing width
+    # and height restated, which is one fewer place for them to disagree.
+    #
+    # COMFYUI_HQ_LATENT_FROM=empty restores the old behaviour for anyone
+    # testing generation rather than editing; it is not the sheet path.
+    if LATENT_FROM_SOURCE:
+        g["latent"] = {"class_type": "VAEEncode",
+                       "inputs": {"pixels": ["src", 0], "vae": ["vae", 0]}}
+    else:
+        g["latent"] = {"class_type": LATENT_NODE,
+                       "inputs": {"width": width, "height": height,
+                                  "batch_size": 1}}
     g["sampler"] = {"class_type": "KSampler",
                     "inputs": {"model": model_src,
                                "positive": ["pos", 0], "negative": ["neg", 0],

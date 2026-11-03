@@ -441,13 +441,17 @@ def _host_ram_available() -> int:
     return -1
 
 
-def _gguf_url() -> str:
+def _gguf_url(name: str | None = None) -> str:
     # An absolute QWEN_EDIT_GGUF_FILE is a local file (e.g. /models/image-gguf/transformers/...,
     # decisions/0012) and goes to from_single_file as-is. Building a Hub URL out
     # of it would produce a malformed "blob/main//models/..." path.
-    if os.path.isabs(GGUF_FILE):
-        return GGUF_FILE
-    return f"https://huggingface.co/{GGUF_REPO}/blob/main/{GGUF_FILE}"
+    #
+    # `name` lets a single JOB pick its quant; None keeps the env-configured
+    # one, so every existing caller is unaffected.
+    f = name or GGUF_FILE
+    if os.path.isabs(f):
+        return f
+    return f"https://huggingface.co/{GGUF_REPO}/blob/main/{f}"
 
 
 def load_pipeline(with_angles: bool = True,
@@ -1104,7 +1108,8 @@ def denoise_cells(cells: list, embeds: dict, seed: int = 0,
                   steps: int | None = None, size: int = 512,
                   with_angles: bool = True, with_lightning: bool = True,
                   angles_scale: float = 1.0, cache_dir: str = "/models",
-                  cfg_scale: float | None = None) -> dict:
+                  cfg_scale: float | None = None,
+                  gguf_file: str | None = None) -> dict:
     """Render every cell with ONE transformer load. Returns {key: PIL image}.
 
     `cfg_scale` overrides the module default so a single JOB can pick its own
@@ -1119,9 +1124,14 @@ def denoise_cells(cells: list, embeds: dict, seed: int = 0,
     token = os.environ.get("HF_TOKEN") or None
     steps = steps if steps is not None else LIGHTNING_STEPS
 
-    logger.info("Denoise pass: %d cell(s), loading %s", len(cells), GGUF_FILE)
+    # A per-JOB quant, so a caller can A/B precisions without an operator
+    # editing QWEN_EDIT_GGUF_FILE and recreating containers. `_gguf_url`
+    # already treats an absolute path as local and a bare name as a Hub
+    # reference, so both forms work here exactly as they do from the env.
+    want_gguf = gguf_file or GGUF_FILE
+    logger.info("Denoise pass: %d cell(s), loading %s", len(cells), want_gguf)
     transformer = QwenImageTransformer2DModel.from_single_file(
-        _gguf_url(),
+        _gguf_url(want_gguf),
         quantization_config=GGUFQuantizationConfig(compute_dtype=DTYPE),
         config=CONFIG_REPO, subfolder="transformer", dtype=DTYPE,
         cache_dir=cache_dir, token=token,

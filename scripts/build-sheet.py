@@ -358,7 +358,7 @@ def stage_turnaround_encode(a):
                    # same reason: a redraw must re-render at the settings the
                    # sheet was built with, not at whatever the box's env says
                    # weeks later. None means "the engine's default".
-                   "steps": a.steps, "cfg": a.cfg}, f, indent=2)
+                   "steps": a.steps, "cfg": a.cfg, "quant": a.quant}, f, indent=2)
     log.info("encoded %d direction prompt(s)%s", len(cells),
              f" (steps={a.steps}, cfg={a.cfg})"
              if (a.steps or a.cfg) else "")
@@ -403,7 +403,8 @@ def stage_turnaround_denoise(a):
     views = qwen_edit.denoise_cells(
         cells, torch.load(_embeds_path(a.work, "turn")),
         seed=cfg["seed"], size=cfg["size"], with_angles=True, angles_scale=1.0,
-        steps=_sampling(cfg)[0], cfg_scale=_sampling(cfg)[1])
+        steps=_sampling(cfg)[0], cfg_scale=_sampling(cfg)[1],
+            gguf_file=_quant_file(cfg))
 
     # Flip the mirror-sourced directions back exactly once, here, so that
     # everything downstream - the action stage, compose, the atlas - sees a
@@ -434,7 +435,9 @@ def _hq_turnaround(a, cfg):
 
     dirs = cfg.get("turnaround_directions") or cfg["directions"]
     _steps, _cfgs = _sampling(cfg, "comfyui-hq")
-    log.info("hq turnaround: %d step(s) at CFG %.1f", _steps, _cfgs)
+    _unet = _quant_file(cfg, "comfyui-hq")
+    log.info("hq turnaround: %d step(s) at CFG %.1f%s", _steps, _cfgs,
+             f" on {_unet}" if _unet else "")
     concept_path = cfg["concept"]
     flipped_path = None
     out = {}
@@ -450,7 +453,7 @@ def _hq_turnaround(a, cfg):
         t0 = time.time()
         png = comfy_client.render(
             src, prompt, negative=engines.HQ_NEGATIVE, seed=cfg["seed"],
-            steps=_steps, cfg=_cfgs,
+            steps=_steps, cfg=_cfgs, unet=_unet,
             size=cfg.get("size", 512))
         out[d] = Image.open(png).convert("RGBA")
         log.info("denoised %d/%d  %s  (%.1fs)", len(out), len(dirs), d,
@@ -485,6 +488,21 @@ def _sampling(cfg, engine=None):
     return int(steps), float(scale)
 
 
+def _quant_file(cfg, engine=None):
+    """The weight file this work directory asks for, or None for the default.
+
+    Resolved from the NAME recorded in config.json, so a redraw loads the same
+    weights the sheet was drawn with - and so nothing downstream ever handles
+    a caller-supplied path.
+    """
+    import engines
+
+    name = cfg.get("quant")
+    if not name:
+        return None
+    return engines.quant_file(name, engine or cfg.get("engine", "diffusers"))
+
+
 def _hq_render_cells(a, cfg, cells):
     """Render action cells through ComfyUI. Returns {key: RGBA image}.
 
@@ -506,7 +524,9 @@ def _hq_render_cells(a, cfg, cells):
     import engines
 
     _steps, _cfgs = _sampling(cfg, "comfyui-hq")
-    log.info("hq cells: %d step(s) at CFG %.1f", _steps, _cfgs)
+    _unet = _quant_file(cfg, "comfyui-hq")
+    log.info("hq cells: %d step(s) at CFG %.1f%s", _steps, _cfgs,
+             f" on {_unet}" if _unet else "")
     out = {}
     tmp = os.path.join(a.work, "_hq_src")
     os.makedirs(tmp, exist_ok=True)
@@ -519,7 +539,7 @@ def _hq_render_cells(a, cfg, cells):
         t0 = time.time()
         png = comfy_client.render(
             src, c["prompt"], negative=engines.HQ_NEGATIVE, seed=cfg["seed"],
-            steps=_steps, cfg=_cfgs,
+            steps=_steps, cfg=_cfgs, unet=_unet,
             size=cfg.get("size", 512), lora_scale=a.angles_scale)
         out[c["key"]] = Image.open(png).convert("RGBA")
         log.info("denoised %d/%d  %s  (%.1fs)", i, len(cells), c["key"],
@@ -749,7 +769,8 @@ def stage_actions_denoise(a):
         rendered = qwen_edit.denoise_cells(
             cells, torch.load(_embeds_path(a.work, "act")), seed=cfg["seed"],
             size=cfg["size"], with_angles=True, angles_scale=a.angles_scale,
-            steps=_sampling(cfg)[0], cfg_scale=_sampling(cfg)[1])
+            steps=_sampling(cfg)[0], cfg_scale=_sampling(cfg)[1],
+            gguf_file=_quant_file(cfg))
 
     # No flip here: _action_cell does not mirror. compose flips whole rows.
     scores = _load_scores(a.work, cfg)
@@ -954,7 +975,8 @@ def stage_explicit_denoise(a):
             cells, torch.load(_embeds_path(a.work, "redraw")),
             seed=cfg["seed"], size=cfg["size"], with_angles=True,
             angles_scale=a.angles_scale,
-            steps=_sampling(cfg)[0], cfg_scale=_sampling(cfg)[1])
+            steps=_sampling(cfg)[0], cfg_scale=_sampling(cfg)[1],
+            gguf_file=_quant_file(cfg))
 
     for c in cells:
         act, d, f_i = c["action"], c["direction"], c["frame"]
@@ -1072,7 +1094,8 @@ def stage_actions_redraw(a):
         rendered = qwen_edit.denoise_cells(
             cells, embeds, seed=cfg["seed"], size=cfg["size"],
             with_angles=True, angles_scale=a.angles_scale,
-            steps=_sampling(cfg)[0], cfg_scale=_sampling(cfg)[1])
+            steps=_sampling(cfg)[0], cfg_scale=_sampling(cfg)[1],
+            gguf_file=_quant_file(cfg))
 
     kept = 0
     for c in cells:
@@ -1188,8 +1211,11 @@ def stage_compose(a):
     # which is wrong the moment a job overrides it or an operator changes it
     # between the render and the compose.
     _s, _c = _sampling(cfg, eng)
+    _q = cfg.get("quant")
     prov = engines.provenance(
         eng, steps=_s, cfg=_c,
+        model_file=(_quant_file(cfg, eng) or None),
+        precision=(engines.QUANTS[_q]["precision"] if _q else None),
         loras=([{"name": engines.HQ_ANGLES_LORA,
                  "scale": cfg.get("angles_scale", 1.0)}]
                if eng == "comfyui-hq" else None))
@@ -1287,6 +1313,9 @@ def main():
     te.add_argument("--cfg", type=float, default=None,
                     help="true CFG scale; >1.0 enables the negative prompt "
                          "and DOUBLES the cost per step")
+    te.add_argument("--quant", default=None,
+                    help="weight quant BY NAME (engines.QUANTS); omit for "
+                         "the engine default")
     te.add_argument("--no-clean-concept", dest="clean_concept",
                     action="store_false", default=True,
                     help="skip keying and ground-stripping the concept. The "
