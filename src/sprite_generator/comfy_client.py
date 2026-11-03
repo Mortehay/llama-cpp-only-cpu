@@ -69,11 +69,37 @@ LATENT_FROM_SOURCE = os.environ.get(
 # Below 1.0 the source latent survives in proportion, which is what makes this
 # an edit of a white-background figure rather than a generation. Too low and a
 # camera rotation cannot happen at all; this is the dial between those.
-# 0.75 MEASURED. At 1.0 the background came back as a painted scene with a
-# horizon on every render; at 0.75 it is clean white, full body, sword intact -
-# keyable, which is the gate this lane had to pass. It also got FASTER (335 ->
-# 235 s/cell), because a partial denoise runs fewer effective steps.
-DENOISE = float(os.environ.get("COMFYUI_HQ_DENOISE", "0.75"))
+# BACK TO 1.0, because 0.75 bought the background by freezing the POSE.
+#
+# At 0.75 the source latent survives - and whatever the source had, it keeps.
+# The background came back clean, and `dir_e` came back FRONTAL instead of a
+# profile, with a correct camera prompt and the angles LoRA at full strength.
+# something2 caught that on the first HQ sheet; the per-frame `facing` check
+# did not, because it compares a cell to its own turnaround reference and that
+# reference was frontal too - the same reference-relative blindness
+# `figure_ratio` has with close-ups.
+#
+# One mechanism, two symptoms. So the background is asked for in the prompt
+# (PROMPT_SUFFIX) rather than preserved by holding the latent still, and the
+# sampler gets its freedom back. Measured at 1.0 with the suffix: a true side
+# profile facing right, clean white background, 85.6% transparent after the
+# cutout with all four corners at alpha 0.
+DENOISE = float(os.environ.get("COMFYUI_HQ_DENOISE", "1.0"))
+
+# ASKING FOR THE BACKGROUND INSTEAD OF PRESERVING IT.
+#
+# denoise 0.75 fixed the invented scenery by keeping the source latent - and
+# kept the source POSE with it, so `dir_e` came back frontal instead of a
+# profile despite a correct camera prompt and the angles LoRA at full
+# strength. One mechanism, two symptoms: whatever the source had, 0.75 keeps.
+#
+# So the background is requested in the prompt instead. "plain white
+# background" is the wording this repo has already measured as working;
+# "transparent background" is on record as making the model PAINT a
+# transparency checkerboard, which the cutout cannot clear. Do not reach for
+# that one.
+PROMPT_SUFFIX = os.environ.get("COMFYUI_HQ_PROMPT_SUFFIX",
+                               ", plain white background")
 
 
 class ComfyError(RuntimeError):
@@ -173,7 +199,8 @@ def build_graph(image_name: str, prompt: str, *, negative: str, seed: int,
         model_src = ["lora", 0]
 
     g["pos"] = {"class_type": "TextEncodeQwenImageEditPlus",
-                "inputs": {"clip": ["clip", 0], "prompt": prompt,
+                "inputs": {"clip": ["clip", 0],
+                           "prompt": prompt + PROMPT_SUFFIX,
                            "vae": ["vae", 0], "image1": ["src", 0]}}
     g["neg"] = {"class_type": "TextEncodeQwenImageEditPlus",
                 "inputs": {"clip": ["clip", 0], "prompt": negative,
