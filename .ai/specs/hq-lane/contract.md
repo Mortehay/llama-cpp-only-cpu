@@ -151,6 +151,60 @@ the west rows keep facing correctly and the lanes stay comparable.
   builds; the solo worker queued the duplicate and rebuilt the whole sheet.
   That was a defect in the **current** lane, found while scoping this one.
 
+## Verified end to end (2026-11-03, job `4307f240`)
+
+A deliberately small job — one action, two directions, two frames — run by
+something2 through its own connector, because the action stage, the cutout on
+HQ output, the per-frame checks and the atlas echo had never been exercised.
+
+```
+atlas.engine = {name: comfyui-hq,
+                model_file: gguf/qwen-image-edit-2511-Q6_K.gguf,
+                precision: Q6_K, steps: 6, cfg: 4.0,
+                loras: [{name: ...multiple-angles-lora, scale: 1.0}]}
+```
+
+- **QA scored 4 HQ cells, zero failures.**
+- **Cutout keys HQ output: 62.9–63.2% transparent.** This is the claim that
+  mattered and the one that was *not* established by looking at a render — a
+  white-*looking* background and an alpha BiRefNet can actually cut are
+  different things.
+- The quant reached the renderer: `config.json` records `quant: q6_k` and
+  ComfyUI's log shows Q6_K loading, so `model_file` is not a configured
+  default echoed back.
+
+**Still unexercised: the redraw rounds on HQ.** That job passed QA with no
+failures, so no redraw ran. The dispatch was verified in isolation (both
+redraw stages resolve engine, sampling and quant from the work directory's
+config) but has never executed on a real HQ sheet.
+
+### Measured cost, both lanes, same model/steps/CFG
+
+| lane | s/cell | 210-cell sheet |
+|---|---|---|
+| diffusers + group offload | ~175 | ~10.2 h |
+| comfyui-hq | ~235 | ~13.7 h |
+
+**The diffusers lane is the recommendation**; `comfyui-hq`'s value is format
+flexibility (it can load fp8 and other formats `GGUFQuantizationConfig`
+cannot), not speed.
+
+### Three wrong diagnoses on the background defect, in order
+
+Recorded because each was stated with more confidence than it had earned, and
+because the thing that finally identified it was output rather than reasoning:
+
+1. **CFG 4.0 was pulling toward "render a game scene"** — disproved: the
+   diffusers lane is clean at CFG 4.0.
+2. **`EmptySD3LatentImage` started from noise** — disproved: `VAEEncode` was
+   demonstrably in the graph and the render came back **byte-identical at the
+   same seed**, which is only possible if the latent is discarded.
+3. That byte-identical pair identified the real cause: **`denoise=1.0`
+   replaces the input latent with pure noise**, so the source could only ever
+   be reference conditioning. At **0.75** it is a genuine edit — clean
+   background, keyable — and *faster* (335 → 235 s/cell), since a partial
+   denoise runs fewer effective steps.
+
 ## Not yet established
 
 Written before the lane has rendered anything. **Unknown until the smoke
