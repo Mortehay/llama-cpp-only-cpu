@@ -116,6 +116,21 @@ fragment of it.
     target the distro's IP and that often survives the restart. **Run
     `make lan-check` (no UAC) and only reach for `lan-expose` if it fails** —
     on 2026-10-23 the IP was unchanged and all five forwards still answered.
+- **`mesh-worker` is a DEFAULT service now, not a profile** (2026-11-04).
+  It was `profiles: ["mesh"]` from when 3D was a `docker exec` spike, so a
+  plain `make up` never started it — while `POST /api/turnaround3d` had
+  already become a real route that writes a row and `send_task`s to the
+  `mesh3d` queue. **A queue with no consumer accepts the message**: the job
+  read `queued` forever. Found `Exited (255) 3 days` with no restart policy;
+  it now has `restart: unless-stopped` and no profile. The `--profile mesh`
+  in the older Makefile targets is harmless and still works.
+  - The endpoint refuses with **503 + `X-Error-Kind: no_mesh_worker`** when
+    nothing consumes the queue, via `jobs._mesh_worker_up()` (a Celery
+    control ping, so the API sees it without importing TripoSR's deps). It
+    **fails OPEN** on a broker fault on purpose. Its false-refusal case: a
+    `--pool=solo` worker busy inside a stage may not answer the ping.
+  - A turnaround is CPU-only, so an idle consumer costs RAM, not VRAM, and
+    does not compete with `sprite-worker` for the card.
 - The repo path holds Cyrillic and a space. Quote every path; prefer
   `-LiteralPath` in PowerShell; keep `scripts/*.ps1` **ASCII-only** (5.1 reads
   ANSI without a BOM and a curly quote becomes a parse error).
@@ -1164,9 +1179,33 @@ SWORD IS NEITHER**
   consumer UI captioned a redraw "redrawn in order, context: f0, f3" and the
   box does neither — frames are rendered in ONE batched pass and neighbours
   condition nothing. Keep it honest if that ever changes.
-- **The sheet conveyor has NO negative prompt and cannot be given one.**
-  `denoise_cells` passes `true_cfg_scale=1.0`, so there is no
-  classifier-free guidance to subtract with. Spell glow and invented props
+- **The sheet conveyor has NO negative prompt BY DEFAULT, and a `cfg` field
+  does not give it one.** `denoise_cells` resolves guidance through
+  `qwen_edit.effective_cfg`, which clamps to 1.0 whenever there is no negative
+  embedding to subtract with — and `QWEN_NEGATIVE` is unset by default, so
+  `encode_cells` writes none.
+  - **A JOB THAT ASKS FOR `cfg: 4.0` RENDERS AT 1.0** (found 2026-11-04).
+    `cfg` is a per-job field, so a caller can ask; nothing happened, and
+    `engines.provenance` echoed the **requested** 4.0, so the atlas claimed
+    settings the pixels never saw. Verified on two real jobs: 8 cells
+    encoded, **0 negative embeddings**. A "CFG 4" preset therefore differs
+    from a "CFG 1" preset **only by step count**, and anyone A/B-ing them is
+    comparing a difference that does not exist. The echo now reports the
+    effective value and the renderer warns once per pass.
+  - Turning guidance on for real is a PAIR plus a cost: `QWEN_NEGATIVE="..."`
+    **and** `QWEN_LIGHTNING=0` (CFG above 1.0 fights the 4-step distillation),
+    at `steps/4` times the wall clock plus a second pass per step. That is
+    the work the HQ lane was built for and it is parked — do not enable it
+    without a measurement.
+  - **Steps ARE a live dial, and they are linear.** Measured 2026-11-04 on
+    Q2_K, 3 cells so the load amortises, both passes warm: **4 steps
+    30.0 s/cell, 8 steps 58.6 s/cell** (1.95x; the 4-step figure reproduces
+    the 30.1 s/cell on record). On one seed and one direction, 8 steps also
+    removed a **duplicated sword** the 4-step render produced — evidence, not
+    a settled property. Measure per-cell cost with MORE THAN ONE CELL: a
+    cold 4-step run against a warm 8-step run made 8 steps look *faster*,
+    because a one-cell pass is mostly model load.
+  Spell glow and invented props
   came from `action_prompts.json` asking for them by name ("a glowing orb
   held at the fingertips", "holding an object out in front"); the fix was to
   rewrite the pose text, stripped from `cast` and `use` on 2026-10-22. Adding
