@@ -3412,6 +3412,24 @@ def build_sheet_job(self, job_id: str):
     if row[1] == "cancelled":
         logger.info("job %s was cancelled before starting", job_id)
         return {"status": "cancelled"}
+    # A FINISHED JOB MUST NOT BE REBUILT BY A REDELIVERY.
+    #
+    # Raising `visibility_timeout` makes redelivery rare, not impossible: a
+    # broker restart, a lost ack or a build that somehow outruns even 24 h all
+    # hand the same task id back. The worker is `--pool=solo`, so the duplicate
+    # does not race the original - it QUEUES, and by the time it runs the row is
+    # already `done`. Without this it would redraw the whole sheet from the
+    # concept, overwrite a sheet something2 has already fetched, and look like
+    # a job that ran twice for no reason.
+    #
+    # `cancelling` is deliberately NOT terminal (see jobs.TERMINAL) and is not
+    # covered here: that status means the card is still busy with this very
+    # job, which is the opposite of a duplicate.
+    if row[1] in ("done", "failed"):
+        logger.warning("job %s is already %s - refusing to rebuild it. This is "
+                       "a REDELIVERY of task %s, not a new request.",
+                       job_id, row[1], getattr(self.request, "id", "?"))
+        return {"status": f"already {row[1]}", "redelivered": True}
 
     work = os.path.join(IMAGES_DIR, f"_job_{job_id}")
     os.makedirs(work, exist_ok=True)

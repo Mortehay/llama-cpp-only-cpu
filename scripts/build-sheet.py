@@ -1211,6 +1211,13 @@ def stage_compose(a):
     # which is wrong the moment a job overrides it or an operator changes it
     # between the render and the compose.
     _s, _c = _sampling(cfg, eng)
+    if eng == "diffusers":
+        # The diffusers lane CLAMPS guidance to 1.0 when there is no negative
+        # embedding to subtract with, so echoing the requested number would
+        # describe a sheet that was never drawn. The HQ lane has a real
+        # negative prompt and needs no clamp, hence the engine test.
+        import qwen_edit as _qe
+        _c = _qe.effective_cfg(_c)
     _q = cfg.get("quant")
     prov = engines.provenance(
         eng, steps=_s, cfg=_c,

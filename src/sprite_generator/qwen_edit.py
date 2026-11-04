@@ -1084,6 +1084,33 @@ LIGHTNING_ENABLED = os.environ.get("QWEN_LIGHTNING", "1").strip().lower() \
     not in ("0", "false", "no")
 
 
+def effective_cfg(want: float | None, has_negative: bool | None = None) -> float:
+    """The guidance that will ACTUALLY be applied, which is not what was asked.
+
+    `true_cfg_scale` above 1.0 makes the pipeline run a second, negative pass
+    per step - and with no negative embedding there is nothing to put in it, so
+    guidance above 1.0 is not merely useless, it has nothing to subtract. The
+    renderer therefore clamps to 1.0, and this is that rule, named once.
+
+    IT EXISTS BECAUSE THE CLAMP WAS INVISIBLE. `cfg` is a per-job field, so a
+    caller could ask for CFG 4 - and with QWEN_NEGATIVE unset (the default)
+    every such job rendered at 1.0 while the atlas echoed 4.0. Verified on two
+    real jobs: 8 cells encoded, 0 negative embeddings. A sheet that reports
+    settings it did not use is worse than one that reports a disappointing
+    number, because the next person A/Bs against a difference that never
+    existed.
+
+    `has_negative` is the per-cell truth where the caller has it (an embeds
+    file written before negatives existed has none, whatever the env says);
+    None falls back to the configured prompt.
+    """
+    if want is None:
+        want = CFG_SCALE
+    if has_negative is None:
+        has_negative = bool(NEGATIVE_PROMPT)
+    return want if (has_negative and want > 1.0) else 1.0
+
+
 def _neg_key(key: str) -> str:
     """Where a cell's negative embedding is stored in the embeds dict.
 
@@ -1261,7 +1288,13 @@ def denoise_cells(cells: list, embeds: dict, seed: int = 0,
         # rather than failing on a missing key.
         neg = embeds.get(_neg_key(c["key"]))
         want = CFG_SCALE if cfg_scale is None else cfg_scale
-        cfg = want if (neg and want > 1.0) else 1.0
+        cfg = effective_cfg(want, has_negative=bool(neg))
+        if want > 1.0 and cfg == 1.0 and i == 0:
+            logger.warning(
+                "CFG %.1f was requested but there is no negative embedding, "
+                "so this pass renders at CFG 1.0. Set QWEN_NEGATIVE (and see "
+                "QWEN_LIGHTNING) if real guidance is wanted - asking for CFG "
+                "alone changes nothing.", want)
         kw = {}
         if cfg > 1.0:
             npe, nmask = neg

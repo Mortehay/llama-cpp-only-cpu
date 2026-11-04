@@ -459,7 +459,26 @@ services:
       # it - dropping /opt/TripoSR broke mesh.py with
       # ModuleNotFoundError: No module named 'tsr'.
       - PYTHONPATH=/opt/TripoSR:/app:/sprite
-    profiles: ["mesh"]
+    # NO `profiles` AND A RESTART POLICY, BOTH DELIBERATE (2026-11-04).
+    #
+    # This was `profiles: ["mesh"]` from when the 3D route was a manual spike
+    # driven by `docker exec`. It is not a spike any more: `POST
+    # /api/turnaround3d` writes a row and `send_task`s to the `mesh3d` queue,
+    # and the queue name is the whole contract. Behind a profile, `make up`
+    # never started it, so the endpoint answered **202 with nothing consuming
+    # the queue** - a job that is accepted, recorded, and then sits forever.
+    # Measured 2026-11-04: the container had been `Exited (255) 3 days` - the
+    # WSL-sweep signature - and no `make up` since had brought it back,
+    # because a profile-gated service is not started by a plain `up -d`.
+    #
+    # `restart: unless-stopped` is the other half. Exit 255 across every
+    # container at the same second is WSL2 reclaiming the distro, and without a
+    # restart policy this one alone stays down after the others come back.
+    #
+    # It costs RAM, not VRAM: `turnaround.py` is CPU-only (the cuda overlay
+    # reserves a device for `mesh.py`/TripoSR, which is still hand-driven), so
+    # an idle consumer does not compete with sprite-worker for the card.
+    restart: unless-stopped
 
   # Stage 3 of the 3D conveyor: mesh -> rigged mesh. See
   # .ai/decisions/0004-pivot-to-3d-conveyor.md

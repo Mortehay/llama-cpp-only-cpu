@@ -554,6 +554,46 @@ class Turnaround3DSpec(BaseModel):
     cell: str = "48x64"
 
 
+MESH_QUEUE = "mesh3d"
+MESH_PING_TIMEOUT_S = float(os.environ.get("MESH_PING_TIMEOUT_S", "2.0"))
+
+
+def _mesh_worker_up() -> bool:
+    """Is anything consuming the mesh3d queue right now?
+
+    Asked over Celery's control channel, which is broadcast on the broker, so
+    the API can see mesh-worker without importing mesh_tasks (it has TripoSR's
+    dependencies and the API has no business carrying them).
+
+    FAILS OPEN ON ANYTHING IT CANNOT PROVE. `active_queues()` returning None
+    means no worker answered, which is the case this guard is for. But an
+    EXCEPTION means the control channel itself is unreadable, and refusing
+    every 3D job because Redis hiccuped would be worse than the bug being
+    fixed - so that path allows the job through.
+
+    KNOWN LIMITATION, stated rather than discovered later: mesh-worker runs
+    `--pool=solo`, and a solo worker busy inside a stage may not answer a
+    control ping within the timeout. That would read as "down" and refuse a job
+    the box could actually have queued. The timeout is generous for a local
+    broker and `MESH_PING_TIMEOUT_S` raises it; a false refusal is a 503 the
+    caller retries, where the bug it replaces was a job that hung forever.
+    """
+    try:
+        from tasks import celery_app
+        replies = celery_app.control.inspect(
+            timeout=MESH_PING_TIMEOUT_S).active_queues()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("could not inspect the mesh3d queue (%s); allowing the "
+                       "job through rather than refusing on a broker fault", e)
+        return True
+    if not replies:
+        return False
+    for queues in replies.values():
+        if any(q.get("name") == MESH_QUEUE for q in (queues or [])):
+            return True
+    return False
+
+
 @router.post("/api/turnaround3d", status_code=202)
 def create_turnaround3d(spec: Turnaround3DSpec, request: Request,
                         authorization: str | None = Header(None)):
@@ -576,9 +616,12 @@ def create_turnaround3d(spec: Turnaround3DSpec, request: Request,
     doing on the card rather than queueing behind it. That is also why it is
     absent from model_gateway.GATED - see mesh_tasks.py.
 
-    202 and poll, like every other generation surface here. something2 cannot
-    poll (specs/something2-provider), so this is not connectable to them as it
-    stands even though a turnaround measures 2m42s, inside their 285s budget.
+    202 and poll, like every other generation surface here - and that IS
+    connectable to something2. This docstring used to say they "cannot poll";
+    that was the superseded reading of their docs, corrected 2026-10-24: they
+    queue the task, do not wait, and poll later. See
+    specs/something2-provider/contract.md, which opens with the correction.
+    A turnaround measures 2m42s, inside their 285s budget either way.
     """
     principal = _require_auth(authorization, "generate")
 
@@ -599,6 +642,20 @@ def create_turnaround3d(spec: Turnaround3DSpec, request: Request,
                    f"{', '.join(missing)}. A turnaround3d is built from an "
                    f"existing job's views, so that job must have completed "
                    f"its turnaround stage.")
+
+    # REFUSE RATHER THAN ACCEPT WORK NOTHING WILL DO.
+    #
+    # `send_task` to a queue with no consumer succeeds: Redis takes the
+    # message, the row says `queued`, and the caller polls a job that will
+    # never start. mesh-worker was profile-gated until 2026-11-04 and was found
+    # `Exited (255) 3 days`, so this was the live behaviour, not a hypothetical.
+    if not _mesh_worker_up():
+        raise HTTPException(
+            status_code=503,
+            detail="No worker is consuming the mesh3d queue, so this job "
+                   "would be accepted and never start. Bring mesh-worker up "
+                   "(`make up`) and retry.",
+            headers={"Retry-After": "30", "X-Error-Kind": "no_mesh_worker"})
 
     job_id = uuid.uuid4()
     with _db() as conn, conn.cursor() as cur:

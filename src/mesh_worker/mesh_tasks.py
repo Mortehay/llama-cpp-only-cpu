@@ -45,6 +45,26 @@ celery_app.conf.task_default_queue = "mesh3d"
 celery_app.conf.task_acks_late = True
 celery_app.conf.worker_prefetch_multiplier = 1
 
+# THE SAME REDELIVERY TRAP AS THE SHEET LANE, AND `task_acks_late` IS WHAT
+# EXPOSES IT HERE.
+#
+# Celery's Redis transport redelivers any message still unacknowledged after
+# `visibility_timeout`, default 3600 s. A turnaround measures ~2m42s, so this
+# does not bite today - but acks are LATE on this app by design (see above),
+# which means the ack lands at the END of the task. Anything that pushes a
+# turnaround past an hour - a bigger cell, a queue of them behind one solo
+# worker, or a stage that hangs on a mesh it cannot reconstruct - gets the job
+# handed back to the broker while it is still running, and `--pool=solo` turns
+# that into a silent re-run after the first pass finishes.
+#
+# Matched to the sprite app's CELERY_VISIBILITY_TIMEOUT_S on purpose: two apps
+# on ONE broker with different visibility timeouts is a difference nobody will
+# remember when a job starts duplicating.
+celery_app.conf.broker_transport_options = {
+    "visibility_timeout": int(os.environ.get("CELERY_VISIBILITY_TIMEOUT_S",
+                                            str(24 * 3600))),
+}
+
 
 def _patch(job_id: str, **cols):
     if not DB_URL or not cols:
