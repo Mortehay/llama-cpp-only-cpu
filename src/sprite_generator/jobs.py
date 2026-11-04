@@ -210,10 +210,49 @@ class JobSpec(BaseModel):
     #
     # CFG ABOVE 1.0 DOUBLES THE WORK PER STEP, because classifier-free
     # guidance runs a second, negative pass - that is not overhead, it IS the
-    # negative prompt. At cfg <= 1.0 a negative prompt is inert, so the
-    # "no negative" variants above are simply cfg 1.0.
+    # negative prompt. At cfg <= 1.0 a negative prompt is inert.
+    #
+    # **BUT ON THE DIFFUSERS LANE `cfg` DOES NOTHING WITHOUT `guidance`**, and
+    # the cfg rows in the table above were never reachable there. Guidance
+    # needs a negative embedding to subtract with, and without one the
+    # renderer clamps to 1.0 - silently, until 2026-11-04. Asking for cfg > 1
+    # on this lane with `guidance` false is now a 422 rather than a clamp, so
+    # the table's cfg rows apply to `comfyui-hq`, or to diffusers WITH
+    # guidance on. Do not read them as diffusers defaults.
     steps: int | None = None
     cfg: float | None = None
+
+    # REAL CLASSIFIER-FREE GUIDANCE ON THE DIFFUSERS LANE. Off by default, so
+    # every existing job renders byte-identically.
+    #
+    # True means: the 4-step Lightning distillation is NOT loaded, `cfg` is
+    # applied for real, and a negative embedding is encoded so there is
+    # something for the guidance to subtract. Those three move together or not
+    # at all - that is the whole reason this is one flag rather than three
+    # fields a caller can combine into a no-op.
+    #
+    # The angles LoRA stays loaded at full strength: only Lightning comes off,
+    # so camera control and the mirrored western azimuths are untouched.
+    #
+    # Expect it to be SLOW. Lightning is what bounds this box to 4 steps, and
+    # without it a usable sheet needs ~12-20 steps, each of which runs twice
+    # for the negative pass. Pair it with a RESIDENT quant (Q2_K): group
+    # offload streams the whole transformer across PCIe once per step, and the
+    # only reason Q6_K is bearable today is that 4 steps bound that cost.
+    #
+    # Ignored by `comfyui-hq`, which is unconditionally guided - that lane has
+    # a real negative prompt and no distillation by definition. The atlas echo
+    # reports what actually happened either way, so a caller never has to
+    # trust this field to know what it got.
+    guidance: bool = False
+
+    # The negative prompt to subtract, when `guidance` is on. None means the
+    # box's own (`engines.HQ_NEGATIVE`), which is reused rather than retyped so
+    # the two lanes cannot drift into subtracting different things.
+    #
+    # Inert without `guidance`, and that combination is refused rather than
+    # accepted-and-ignored.
+    negative_prompt: str | None = None
 
     # WHICH QUANT, BY NAME. Declared alongside steps/cfg because the three are
     # one decision: the measured timings above are all Q6_K, so a job asking
@@ -405,6 +444,8 @@ def create_job(spec: JobSpec, request: Request,
                        f"consumed. It will not succeed on retry.",
                 headers={"X-Error-Kind": "engine_unavailable"})
 
+    validate_guidance(spec)
+
     job_id = uuid.uuid4()
     with _db() as conn, conn.cursor() as cur:
         cur.execute(
@@ -552,6 +593,86 @@ class Turnaround3DSpec(BaseModel):
     """A static 8-direction turnaround built from an existing job's views."""
     source_job: str
     cell: str = "48x64"
+
+
+GUIDANCE_ERROR_KIND = "invalid_guidance"
+
+# THE RENDERER HALF DOES NOT EXIST YET, SO A WELL-FORMED REQUEST IS REFUSED.
+#
+# The fields, their validation and the echo contract are agreed and tested;
+# what is missing is `denoise_cells` actually dropping Lightning and encoding a
+# negative embedding. Accepting `guidance: true` before that exists would
+# render the job UNGUIDED and report success - which is the exact failure this
+# whole contract was written to remove, and the same shape as the `quant` field
+# that selected a weight the placement code never honoured.
+#
+# Flip to True in the commit that lands the renderer, and delete the branch
+# below with it. The test asserts both halves, so this cannot be forgotten in
+# one place and remembered in the other.
+GUIDANCE_IMPLEMENTED = False
+GUIDANCE_PENDING_KIND = "guidance_not_implemented"
+
+
+def validate_guidance(spec) -> None:
+    """Refuse a guidance/cfg combination that would be accepted and ignored.
+
+    A FUNCTION, NOT INLINE IN THE HANDLER, so the contract can be tested
+    without queueing a real sheet. The refusal cases are safe over HTTP (they
+    raise before the row is written), but the ACCEPTED case is not - asserting
+    it through the endpoint would start hours of GPU work to prove a
+    validator said yes.
+
+    SCOPED TO THE DIFFUSERS LANE ON PURPOSE. `comfyui-hq` is unconditionally
+    guided - real negative prompt, no distillation - so an HQ row sending
+    `cfg: 4` with no `guidance` field is correct there and must not 422.
+    This check exists for the lane where the silent clamp lived.
+
+    Refusing rather than warning is the lesson from that clamp: a request for
+    cfg 4 that rendered at 1.0 produced sheets indistinguishable from the
+    unguided lane, and an A/B against them compared a difference that did not
+    exist. Every message says the job was NOT queued, because a caller's
+    retry logic needs to know no concept was consumed.
+    """
+    if spec.engine != DEFAULT_ENGINE:
+        return
+    if spec.guidance and (spec.cfg is None or spec.cfg <= 1.0):
+        raise HTTPException(
+            status_code=422,
+            detail="guidance=true needs cfg > 1.0: classifier-free guidance "
+                   "with a scale of 1.0 subtracts nothing, so this would "
+                   "render exactly as the unguided lane while costing more. "
+                   "This job was NOT queued and no concept was consumed. "
+                   "Send cfg 2.5-4.0, or guidance=false.",
+            headers={"X-Error-Kind": GUIDANCE_ERROR_KIND})
+    if not spec.guidance and spec.cfg is not None and spec.cfg > 1.0:
+        raise HTTPException(
+            status_code=422,
+            detail=f"cfg {spec.cfg} has no effect on the diffusers lane "
+                   f"without guidance=true: there is no negative embedding to "
+                   f"subtract with, so the renderer would clamp to 1.0 and "
+                   f"the sheet would be identical to a cfg 1.0 job. This job "
+                   f"was NOT queued and no concept was consumed. Send "
+                   f"guidance=true, or drop cfg.",
+            headers={"X-Error-Kind": GUIDANCE_ERROR_KIND})
+    if spec.negative_prompt and not spec.guidance:
+        raise HTTPException(
+            status_code=422,
+            detail="negative_prompt needs guidance=true: without "
+                   "classifier-free guidance there is no negative pass to put "
+                   "it in, so it would be encoded and ignored. This job was "
+                   "NOT queued and no concept was consumed.",
+            headers={"X-Error-Kind": GUIDANCE_ERROR_KIND})
+    # Checked LAST, so a malformed request still gets the specific message
+    # that tells the caller what to fix rather than a blanket "not yet".
+    if spec.guidance and not GUIDANCE_IMPLEMENTED:
+        raise HTTPException(
+            status_code=422,
+            detail="guidance is accepted by this API but the renderer half is "
+                   "not built yet: Lightning is still loaded and no negative "
+                   "embedding is encoded, so the sheet would come back "
+                   "UNGUIDED while reporting success. Refusing instead. This "
+                   "job was NOT queued and no concept was consumed.",
+            headers={"X-Error-Kind": GUIDANCE_PENDING_KIND})
 
 
 MESH_QUEUE = "mesh3d"

@@ -3521,7 +3521,18 @@ def build_sheet_job(self, job_id: str):
                               *(["--cfg", str(spec["cfg"])]
                                 if spec.get("cfg") else []),
                               *(["--quant", str(spec["quant"])]
-                                if spec.get("quant") else [])],
+                                if spec.get("quant") else []),
+                              # Guidance is a STORE_TRUE flag, so absent means
+                              # off and an older spec is untouched. It is
+                              # passed at ENCODE because that is where the
+                              # negative embedding is made - a sheet encoded
+                              # without one can never be guided later, whatever
+                              # the denoise stage is told.
+                              *(["--guidance"]
+                                if spec.get("guidance") else []),
+                              *(["--negative-prompt",
+                                 str(spec["negative_prompt"])]
+                                if spec.get("negative_prompt") else [])],
         "actions-encode": ["--actions", ",".join(spec.get("actions", ["walk"])),
                            "--frames", str(spec.get("frames", 4))],
         "compose": [sheet_path, "--cell", cell, "--colors", str(colors)],
