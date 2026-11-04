@@ -173,10 +173,16 @@ def _action_plan(cfg, actions=None, frames=None, directions=None):
     # will be produced by flipping.
     if directions is None:
         directions = cfg.get("render_directions") or cfg["directions"]
+    # The body plan rides on cfg, so every caller of this function - encode,
+    # denoise, the redraw rounds and compose - gets the same pose vocabulary
+    # from one place. Threading it through five call sites instead is how the
+    # three derivations above drifted in the first place.
+    body_plan = cfg.get("body_plan")
     return [(act, d, f_i, pose)
             for d in directions
             for act in actions
-            for f_i, pose in enumerate(action_lib.frames(act, d, frames))]
+            for f_i, pose in enumerate(
+                action_lib.frames(act, d, frames, body_plan=body_plan))]
 
 
 def _key(act, d, f_i):
@@ -194,8 +200,13 @@ def _load_scores(work, cfg=None) -> dict:
     if os.path.isfile(path):
         with open(path) as fh:
             return json.load(fh)
+    # `body_plan` is carried in the LEDGER so `_record` can look up a frame's
+    # pose text without a cfg argument threaded through every scoring call.
+    # Absent on an older sheet, which reads as humanoid - correct, since that
+    # is the only body those sheets could have been drawn with.
     return {"seed": (cfg or {}).get("seed", 0), "cells": {},
-            "rounds": [], "engine": None}
+            "rounds": [], "engine": None,
+            "body_plan": (cfg or {}).get("body_plan")}
 
 
 def _save_scores(work, scores):
@@ -236,7 +247,11 @@ def _record(scores, act, d, f_i, attempt, seed, metrics):
     pose = None
     try:
         import actions as action_lib
-        poses = action_lib.frames(act, d)
+        # The BODY matters here too: reading a quadruped's frame out of the
+        # humanoid list could match the overhead exemption on words this
+        # creature's pose never contained.
+        poses = action_lib.frames(act, d,
+                                  body_plan=(scores or {}).get("body_plan"))
         if f_i < len(poses):
             pose = poses[f_i]
     except Exception as e:  # noqa: BLE001 - never lose a scored cell to this
@@ -667,6 +682,11 @@ def stage_actions(a):
 
     views = {d: Image.open(os.path.join(a.work, f"dir_{d}.png"))
              for d in render}
+    # Into cfg BEFORE the plan is built, so the poses encoded here and the
+    # poses every later stage looks up come from the same vocabulary.
+    if a.body_plan:
+        cfg["body_plan"] = a.body_plan
+        log.info("body plan: %s", a.body_plan)
     plan = _action_plan({**cfg, "actions": actions}, frames=a.frames,
                         directions=render)
     cells = [_action_cell(qwen_edit, views, act, d, f_i, pose)
@@ -686,6 +706,8 @@ def stage_actions(a):
     cfg.update({"actions": actions, "frames": effective,
                 "frames_requested": a.frames,
                 "render_directions": render, "mirrored": mirrored})
+    if a.body_plan:
+        cfg["body_plan"] = a.body_plan
     with open(_cfg_path(a.work), "w") as f:
         json.dump(cfg, f, indent=2)
     log.info("encoded %d action prompt(s)", len(cells))
@@ -883,7 +905,8 @@ def _explicit_plan(work, cfg, scores, wanted):
         if d not in rendered_dirs:
             log.warning("direction %r was never rendered; skipping", d)
             continue
-        poses = action_lib.frames(act, d, cfg["frames"])
+        poses = action_lib.frames(act, d, cfg["frames"],
+                                  body_plan=cfg.get("body_plan"))
         if f_i >= len(poses):
             log.warning("%s %s has no frame %d; skipping", act, d, f_i)
             continue
@@ -1065,7 +1088,8 @@ def stage_actions_redraw(a):
     row_seed = {}
     cells = []
     for act, d, f_i in targets:
-        poses = action_lib.frames(act, d, cfg["frames"])
+        poses = action_lib.frames(act, d, cfg["frames"],
+                                  body_plan=cfg.get("body_plan"))
         if f_i >= len(poses):
             continue
         key = _key(act, d, f_i)
@@ -1220,7 +1244,7 @@ def stage_compose(a):
         _c = _qe.effective_cfg(_c)
     _q = cfg.get("quant")
     prov = engines.provenance(
-        eng, steps=_s, cfg=_c,
+        eng, steps=_s, cfg=_c, body_plan=cfg.get("body_plan"),
         model_file=(_quant_file(cfg, eng) or None),
         precision=(engines.QUANTS[_q]["precision"] if _q else None),
         loras=([{"name": engines.HQ_ANGLES_LORA,
@@ -1334,6 +1358,12 @@ def main():
     ae = sub.add_parser("actions-encode")
     ae.add_argument("--actions", default="walk")
     ae.add_argument("--frames", type=int, default=4)
+    # Recorded into config.json here, so the redraw rounds and compose - which
+    # take no arguments and read only the config - render the same body a
+    # sheet was encoded for. A redraw that silently reverted to humanoid poses
+    # would mix two bodies inside one sheet.
+    ae.add_argument("--body-plan", default=None,
+                    choices=["humanoid", "quadruped"])
 
     ad = sub.add_parser("actions-denoise")
     ad.add_argument("--angles-scale", type=float, default=0.4,

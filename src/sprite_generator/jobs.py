@@ -254,6 +254,40 @@ class JobSpec(BaseModel):
     # accepted-and-ignored.
     negative_prompt: str | None = None
 
+    # WHICH BODY THE POSE TEXT DESCRIBES. Unset means humanoid, which is what
+    # every existing job gets and is byte-identical to today.
+    #
+    # It exists because `action_prompts.json` is written in human anatomy -
+    # "arms at sides", "fingers open", "weight centred on both feet" - and the
+    # editor obeys it. A four-legged beast sent through the humanoid lists came
+    # back as an upright bipedal beast-man, and QA PASSED it: every check is
+    # reference-relative or a colour histogram, and a biped and a quadruped of
+    # the same creature share a colour histogram.
+    #
+    # EXPLICIT, NOT DETECTED. Zero-shot CLIP classification of the concept was
+    # built and measured on 2026-11-04: 64% accurate, and every miss was a prop
+    # called HUMANOID with high confidence - a six-legged beetle at 0.996 -
+    # while the two real quadrupeds scored 0.748 and 0.849. No confidence
+    # threshold separates those, so detection was dropped rather than shipped
+    # behind a number that does not work.
+    #
+    # It does NOT fix the directions. The turnaround is wrong for quadrupeds
+    # for a different reason (the angles LoRA), in a different stage, and this
+    # field does not touch it. See qwen_edit.AZIMUTHS.
+    body_plan: str | None = None
+
+    @field_validator("body_plan")
+    @classmethod
+    def _known_body_plan(cls, v):
+        if v is not None and v not in action_lib.BODY_PLANS:
+            raise ValueError(
+                f"body_plan={v!r} is not one of {list(action_lib.BODY_PLANS)}. "
+                f"Other bodies - six legs, serpents, slimes, winged - are "
+                f"deliberately out of scope: there is no pose text for them "
+                f"and drawing them from humanoid poses is the defect this "
+                f"field exists to prevent.")
+        return v
+
     # WHICH QUANT, BY NAME. Declared alongside steps/cfg because the three are
     # one decision: the measured timings above are all Q6_K, so a job asking
     # for 6 steps at CFG 4 against the box's default Q2_K would be an A/B
@@ -445,6 +479,7 @@ def create_job(spec: JobSpec, request: Request,
                 headers={"X-Error-Kind": "engine_unavailable"})
 
     validate_guidance(spec)
+    validate_body_plan(spec)
 
     job_id = uuid.uuid4()
     with _db() as conn, conn.cursor() as cur:
@@ -673,6 +708,34 @@ def validate_guidance(spec) -> None:
                    "UNGUIDED while reporting success. Refusing instead. This "
                    "job was NOT queued and no concept was consumed.",
             headers={"X-Error-Kind": GUIDANCE_PENDING_KIND})
+
+
+BODY_PLAN_ERROR_KIND = "unsupported_body_plan"
+
+
+def validate_body_plan(spec) -> None:
+    """Refuse an action this body has no pose text for, before anything runs.
+
+    `cast` and `use` need hands. A quadruped asking for them would otherwise be
+    drawn from humanoid poses and come back as an upright beast-man that passes
+    every QA check - which is the defect `body_plan` exists to remove, so
+    falling back would defeat the field entirely.
+
+    Named at submit, so the caller keeps its concept and learns exactly which
+    actions to drop rather than discovering it from a sheet hours later.
+    """
+    if not spec.body_plan or spec.body_plan == action_lib.HUMANOID:
+        return
+    bad = action_lib.unsupported(spec.actions, spec.body_plan)
+    if bad:
+        raise HTTPException(
+            status_code=422,
+            detail=f"body_plan {spec.body_plan!r} has no pose text for "
+                   f"{bad}: those actions need hands, so they are refused "
+                   f"rather than drawn from humanoid poses. This job was NOT "
+                   f"queued and no concept was consumed. Remove them and "
+                   f"resubmit.",
+            headers={"X-Error-Kind": BODY_PLAN_ERROR_KIND})
 
 
 MESH_QUEUE = "mesh3d"

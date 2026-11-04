@@ -3533,8 +3533,13 @@ def build_sheet_job(self, job_id: str):
                               *(["--negative-prompt",
                                  str(spec["negative_prompt"])]
                                 if spec.get("negative_prompt") else [])],
+        # `--body-plan` goes on actions-encode because the pose text is baked
+        # into embeds_act.pt there; a later stage told a different body would
+        # render from embeddings that no longer match the file.
         "actions-encode": ["--actions", ",".join(spec.get("actions", ["walk"])),
-                           "--frames", str(spec.get("frames", 4))],
+                           "--frames", str(spec.get("frames", 4)),
+                           *(["--body-plan", str(spec["body_plan"])]
+                             if spec.get("body_plan") else [])],
         "compose": [sheet_path, "--cell", cell, "--colors", str(colors)],
     }
 

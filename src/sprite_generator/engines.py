@@ -254,10 +254,29 @@ def unavailable_reason(engine: str) -> str | None:
     return None
 
 
+def _body_plan_echo(body_plan: str | None) -> dict:
+    """`body_plan` for the atlas, or nothing at all when none was asked for.
+
+    OMITTED rather than reported as "humanoid" when unset, so an atlas written
+    before this existed and an atlas from a job that never mentioned a body
+    read identically. A consumer checking for a quadruped sheet tests for the
+    key; it cannot be misled by a default that was never a caller's choice.
+
+    `source` is always "requested": detection was measured and dropped (64%,
+    with props confidently called humanoid), so a value here is ALWAYS one a
+    caller sent. If detection is ever added, this is where "detected" and a
+    confidence belong - and the key must keep meaning "what actually drew it".
+    """
+    if not body_plan:
+        return {}
+    return {"body_plan": {"value": body_plan, "source": "requested"}}
+
+
 def provenance(engine: str, *, steps: int | None = None,
                cfg: float | None = None, loras: list | None = None,
                model_file: str | None = None,
-               precision: str | None = None) -> dict:
+               precision: str | None = None,
+               body_plan: str | None = None) -> dict:
     """What actually drew this sheet, for the atlas and the job record.
 
     The arguments exist so a caller passes the values IT used rather than the
@@ -283,6 +302,7 @@ def provenance(engine: str, *, steps: int | None = None,
                 {"name": qwen_edit.LIGHTNING_WEIGHT,
                  "scale": qwen_edit.LIGHTNING_SCALE},
             ],
+            **_body_plan_echo(body_plan),
         }
     return {
         "name": "comfyui-hq",
@@ -293,4 +313,5 @@ def provenance(engine: str, *, steps: int | None = None,
         "loras": loras if loras is not None else [
             {"name": HQ_ANGLES_LORA, "scale": HQ_ANGLES_SCALE},
         ],
+        **_body_plan_echo(body_plan),
     }

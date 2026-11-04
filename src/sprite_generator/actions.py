@@ -91,6 +91,18 @@ def _parse(doc: dict):
                          "skipping it. See action_prompts.json _readme.", key)
             continue
         actions[key] = {f: list(v) for f, v in frames.items() if v}
+        # Non-human bodies live under their own key, and ABSENCE IS THE
+        # REFUSAL - `cast` and `use` need hands, so they simply have no
+        # quadruped block and `supports()` answers False. Keeping a separate
+        # list of unsupported actions would be a second place to forget.
+        quad = entry.get("frames_quadruped")
+        if quad and "side" in quad:
+            actions[key]["__quadruped__"] = {
+                f: list(v) for f, v in quad.items() if v}
+        elif quad:
+            logger.error("action %r has frames_quadruped with no 'side' "
+                         "family; ignoring it. See action_prompts.json "
+                         "_readme.", key)
         labels[key] = entry.get("sheet_label") or entry.get("label") or key
 
     return actions, families, labels
@@ -193,27 +205,67 @@ def label(action: str) -> str:
     return _load()[2].get(action, action)
 
 
-def frames(action: str, direction: str, count: int | None = None) -> list:
+HUMANOID = "humanoid"
+QUADRUPED = "quadruped"
+BODY_PLANS = (HUMANOID, QUADRUPED)
+_QUAD_KEY = "__quadruped__"
+
+
+def supports(action: str, body_plan: str | None) -> bool:
+    """Can this action be drawn for this body plan at all?
+
+    False means there is no pose text for it, which is a REFUSAL rather than a
+    reason to fall back - `cast` and `use` need hands, and drawing them from
+    humanoid text is what produced an upright bipedal beast-man that passed
+    every QA check.
+    """
+    if not body_plan or body_plan == HUMANOID:
+        return action in _load()[0]
+    entry = _load()[0].get(action)
+    return bool(entry and entry.get(_QUAD_KEY))
+
+
+def unsupported(actions_wanted, body_plan: str | None) -> list:
+    """Which of these actions this body plan cannot do. Empty when all fine."""
+    return [a for a in (actions_wanted or []) if not supports(a, body_plan)]
+
+
+def frames(action: str, direction: str, count: int | None = None,
+           body_plan: str | None = None) -> list:
     """Frame poses for one action seen from one direction.
 
     Falls back to the "side" set when an action has no entry for that family,
     which is correct for anything genuinely view-independent (idle, sway) and
     is a visible-but-harmless approximation for anything else.
+
+    `body_plan` selects the pose vocabulary. It NEVER falls back to humanoid:
+    asking for a quadruped pose that does not exist raises, because the silent
+    alternative is a four-legged creature rendered from "arms at sides" - the
+    exact defect this parameter exists to remove. Callers that want a graceful
+    answer ask `supports()` first, and the API does that at submit time.
     """
     actions = _load()[0]
     if action not in actions:
         raise KeyError(f"unknown action {action!r}; have {sorted(actions)}")
     by_family = actions[action]
+    if body_plan and body_plan != HUMANOID:
+        by_family = by_family.get(_QUAD_KEY)
+        if not by_family:
+            raise KeyError(
+                f"action {action!r} has no {body_plan} pose text; it is not "
+                f"supported for that body and must be refused, not drawn from "
+                f"humanoid poses")
     poses = by_family.get(family(direction)) or by_family["side"]
     return poses[:count] if count else list(poses)
 
 
-def available_frames(action: str, direction: str) -> int:
+def available_frames(action: str, direction: str,
+                     body_plan: str | None = None) -> int:
     """How many distinct poses exist for this action from this view family."""
-    return len(frames(action, direction))
+    return len(frames(action, direction, body_plan=body_plan))
 
 
-def max_frames(actions=None, directions=None) -> int:
+def max_frames(actions=None, directions=None, body_plan=None) -> int:
     """The largest frame count a sheet over these axes can actually be built at.
 
     `frames()` truncates to the poses that exist, so asking for more than this
@@ -226,7 +278,14 @@ def max_frames(actions=None, directions=None) -> int:
     directions = list(directions) if directions else sorted(FAMILIES)
     if not actions or not directions:
         return 0
-    return min(available_frames(a, d) for a in actions for d in directions)
+    # An action this body cannot do has no frame count to contribute; the
+    # submit-time refusal is what reports it, not a zero that would silently
+    # drag the whole sheet's frame count to nothing.
+    actions = [a for a in actions if supports(a, body_plan)]
+    if not actions:
+        return 0
+    return min(available_frames(a, d, body_plan)
+               for a in actions for d in directions)
 
 
 def catalog() -> dict:
