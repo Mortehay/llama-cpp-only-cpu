@@ -381,6 +381,33 @@ AZIMUTH_HINTS = {
 # it faces SCREEN-RIGHT. A viewer who sees your right side sees you facing
 # their right, so "right side" is subject-relative and the compass keys are
 # camera azimuths, which is what a caller mapping facings onto rows needs.
+#
+# QUADRUPEDS: ALL 8 DIRECTIONS MEASURED, AND THE BODY PLAN IS NOT THE CASUALTY
+# (2026-11-04, Beast Skirmisher concept at its own seed 1315155516, baseline
+# prompts, `_quad8`). This extends the grey-wolf note above from 3 directions
+# to 8, on a second quadruped.
+#
+#   |e - w|   53.55   |e - mirror(w)|  82.77   NOT a mirrored pair
+#   |ne - nw| 70.69   |ne - mirror(nw)| 31.12  correctly mirrored
+#   |se - sw| 34.92   |se - mirror(sw)| 75.48  collapsed onto each other
+#   |s - se|  21.11                            front quarter sits on the front
+#
+# Read that as: the quadruped inherits the SAME failures a humanoid has -
+# front quarters collapse, `w` is not a mirror of `e` - plus one of its own,
+# the wolf's symptom, `s` comes back as a three-quarter holding the concept's
+# pose rather than a true front view. By eye, `e` faces screen-LEFT and `w`
+# faces screen-RIGHT, i.e. the profile pair is swapped as well as unmirrored.
+# `n` is a genuine back view. The back quarters are fine, exactly as on a
+# humanoid.
+#
+# **ALL EIGHT KEPT FOUR LEGS.** That is the load-bearing part. The turnaround
+# stage carries no pose text beyond the camera trigger, so it does not invent
+# a body - the upright bipedal beast-man that something2 reported appears only
+# in ACTION cells, where `action_prompts.json` supplies human anatomy ("arms
+# at sides", "fingers open"). So the two defects live in different stages and
+# have different fixes: pose text owns the body plan, this LoRA owns the
+# directions. Do not conflate them, and do not expect a pose-text fix to
+# straighten the turnaround.
 
 # Global override, still available for experiments. Applied to every azimuth.
 EXTRA_PROMPT = os.environ.get("QWEN_EXTRA_PROMPT", "")
