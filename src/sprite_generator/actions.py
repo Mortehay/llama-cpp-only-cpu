@@ -104,6 +104,13 @@ def _parse(doc: dict):
                          "family; ignoring it. See action_prompts.json "
                          "_readme.", key)
         labels[key] = entry.get("sheet_label") or entry.get("label") or key
+        # Played once and held on its last frame (death). Kept beside the
+        # pose lists under reserved keys, the same way the quadruped block
+        # is, so one reload swaps all of it together.
+        if entry.get("one_shot"):
+            actions[key][_ONE_SHOT_KEY] = True
+        if entry.get("qc_exempt"):
+            actions[key][_QC_EXEMPT_KEY] = dict(entry["qc_exempt"])
 
     return actions, families, labels
 
@@ -209,6 +216,45 @@ HUMANOID = "humanoid"
 QUADRUPED = "quadruped"
 BODY_PLANS = (HUMANOID, QUADRUPED)
 _QUAD_KEY = "__quadruped__"
+_ONE_SHOT_KEY = "__one_shot__"
+_QC_EXEMPT_KEY = "__qc_exempt__"
+
+
+def one_shot(action: str) -> bool:
+    """Is this action played once and held on its last frame (death)?"""
+    return bool((_load()[0].get(action) or {}).get(_ONE_SHOT_KEY))
+
+
+def qc_exempt(action: str, frame: int) -> tuple:
+    """QA checks that do not apply to this frame of this action.
+
+    A lying body has no head-above-hips lean to compare with the standing
+    turnaround reference (`facing`), and its area against that reference is
+    not a framing signal (`close_up`) - so from `from_frame` on, death frames
+    are not judged on those. Declared per action in action_prompts.json
+    (`qc_exempt`), never inferred: an exemption nobody wrote down is a check
+    that silently stopped working.
+    """
+    rule = (_load()[0].get(action) or {}).get(_QC_EXEMPT_KEY)
+    if not rule or frame < int(rule.get("from_frame", 0)):
+        return ()
+    return tuple(rule.get("checks") or ())
+
+
+def _spread(poses: list, count: int) -> list:
+    """`count` poses spread evenly from the FIRST to the LAST, inclusive.
+
+    For a one-shot action the last pose is the one the animation holds on, so
+    it must be the final frame whatever length is asked for: six poses at four
+    frames give 0, 2, 3, 5 (struck, buckling, toppling, lying). One frame is
+    the held pose alone.
+    """
+    n = len(poses)
+    if count >= n:
+        return list(poses)
+    if count == 1:
+        return [poses[-1]]
+    return [poses[round(i * (n - 1) / (count - 1))] for i in range(count)]
 
 
 def supports(action: str, body_plan: str | None) -> bool:
@@ -256,6 +302,9 @@ def frames(action: str, direction: str, count: int | None = None,
                 f"supported for that body and must be refused, not drawn from "
                 f"humanoid poses")
     poses = by_family.get(family(direction)) or by_family["side"]
+    if count and actions[action].get(_ONE_SHOT_KEY):
+        # A loop may be cut short; a one-shot must still END on its last pose.
+        return _spread(poses, count)
     return poses[:count] if count else list(poses)
 
 
@@ -293,7 +342,14 @@ def catalog() -> dict:
     known, _, labels = _load()
     return {
         "actions": [
-            {"id": a, "label": labels.get(a, a), "max_frames": max_frames([a])}
+            {"id": a, "label": labels.get(a, a), "max_frames": max_frames([a]),
+             # Played once and held on the last frame; the atlas row says
+             # `"play": "once"`. Requesting fewer frames keeps the last pose.
+             **({"one_shot": True} if known[a].get(_ONE_SHOT_KEY) else {}),
+             # Which body plans can draw it - `quadruped` only when the action
+             # has its own four-legged pose text.
+             "body_plans": [HUMANOID] + ([QUADRUPED]
+                                         if known[a].get(_QUAD_KEY) else [])}
             for a in sorted(known)
         ],
         "max_frames": max_frames(),

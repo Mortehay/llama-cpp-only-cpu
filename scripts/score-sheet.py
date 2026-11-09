@@ -84,9 +84,14 @@ def score_job(work: str, quiet: bool = False) -> dict:
                 if not os.path.isfile(path):
                     continue
                 m = sheet_qc.measure(Image.open(path), refs.get(d))
+                try:
+                    import actions as action_lib
+                    exempt = action_lib.qc_exempt(act, f)
+                except Exception:  # noqa: BLE001 - scoring must not die on it
+                    exempt = ()
                 rows.append({
                     "action": act, "direction": d, "frame": f,
-                    "failed_checks": sheet_qc.failures(m),
+                    "failed_checks": sheet_qc.failures(m, exempt=exempt),
                     "score": round(sheet_qc.score(m), 3),
                     "metrics": {k: (round(v, 4) if isinstance(v, float) else v)
                                 for k, v in m.items()},

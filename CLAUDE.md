@@ -162,6 +162,21 @@ fragment of it.
   wolf's facing 8/8 and lost props - do not make it the default. A work dir
   with no recorded `ref_size` is legacy and stays 1024 (`build-sheet
   _ref_size`). Report: `C:\Users\linuser\sprite-speed-report-2026-11-09\`.
+- **`death` is ONE-SHOT: `actions.frames` SPREADS it, it does not truncate**
+  (2026-11-09). `one_shot: true` in action_prompts.json makes a shorter
+  request pick poses first-to-LAST, so the held lying pose is always the final
+  frame. Anything that looks a pose up by frame index must pass the same
+  count (`build-sheet._record` reads it from `scores.json["frames"]`) - the
+  full list is the wrong index for a one-shot. `qc_exempt` drops `facing` and
+  `close_up` from frame 1; `border` is never exempt. Atlas rows carry
+  `"play": "once"`, a key something2 consumes - do not rename it.
+  - **Never write "ground" in a pose.** "lying ... on the ground" made the
+    model paint a whole scene behind every lying frame (backdrop 0.34-0.55
+    vs 0.08 allowed, upright frames ~0.01). BiRefNet hid it in the cutout,
+    so the sheet LOOKED fine - but with QA on, redraws re-roll it forever.
+    `test-action-poses` fails a one-shot pose that says it. Untested
+    hypothesis: `walk front`'s "foot flat on the ground" may be why `s` rows
+    keep failing `backdrop`.
 - **Generation failing while the API answers 200? Run `make gpu-health` FIRST.**
   A faulted CUDA context in the worker produces three *different* errors
   (allocator assert at 1024, a `c10::Half` dtype error at 512, "device not

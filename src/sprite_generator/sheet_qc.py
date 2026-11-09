@@ -422,7 +422,8 @@ def measure(img: Image.Image, view: Reference | None = None,
 
 
 def failures(m: dict, neighbours: list | None = None,
-             pose: str | None = None, reference: bool = False) -> list:
+             pose: str | None = None, reference: bool = False,
+             exempt: tuple = ()) -> list:
     """Which checks this frame fails. An empty list means it passes.
 
     `pose` is the frame's pose text, needed only by the border check: a frame
@@ -472,6 +473,12 @@ def failures(m: dict, neighbours: list | None = None,
     # the first `wide` sheet.
     if border_qc.ENFORCE and border_qc.is_cut(m, pose=pose, reference=reference):
         bad.append("top_cut")
+    # Checks this frame's ACTION declares meaningless for it
+    # (actions.qc_exempt - a lying death frame has no facing lean and no
+    # standing area to compare). Dropped from the verdict only: the metrics
+    # are still measured and recorded, so the call stays visible.
+    if exempt:
+        bad = [b for b in bad if b not in exempt]
     return bad
 
 

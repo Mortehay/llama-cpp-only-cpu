@@ -204,9 +204,13 @@ def _load_scores(work, cfg=None) -> dict:
     # pose text without a cfg argument threaded through every scoring call.
     # Absent on an older sheet, which reads as humanoid - correct, since that
     # is the only body those sheets could have been drawn with.
+    # `frames` too: a ONE-SHOT action (death) picks its poses spread over the
+    # list, so frame 3 of a 4-frame death is pose 5, not pose 3. `_record`
+    # must look a frame's pose up with the same count the encoder used.
     return {"seed": (cfg or {}).get("seed", 0), "cells": {},
             "rounds": [], "engine": None,
-            "body_plan": (cfg or {}).get("body_plan")}
+            "body_plan": (cfg or {}).get("body_plan"),
+            "frames": (cfg or {}).get("frames")}
 
 
 def _save_scores(work, scores):
@@ -245,15 +249,18 @@ def _record(scores, act, d, f_i, attempt, seed, metrics):
     # no geometry can tell a sword tip from a clipped crown. Looked up rather
     # than threaded through `measure`, which has no idea which cell it holds.
     pose = None
+    exempt = ()
     try:
         import actions as action_lib
         # The BODY matters here too: reading a quadruped's frame out of the
         # humanoid list could match the overhead exemption on words this
-        # creature's pose never contained.
-        poses = action_lib.frames(act, d,
+        # creature's pose never contained. And the COUNT: a one-shot action
+        # selects a spread of its poses, so the full list is the wrong index.
+        poses = action_lib.frames(act, d, (scores or {}).get("frames"),
                                   body_plan=(scores or {}).get("body_plan"))
         if f_i < len(poses):
             pose = poses[f_i]
+        exempt = action_lib.qc_exempt(act, f_i)
     except Exception as e:  # noqa: BLE001 - never lose a scored cell to this
         # `log`, not `logger`: this module has no `logger`, and a NameError
         # raised INSIDE an except block replaces the real error with a
@@ -267,7 +274,7 @@ def _record(scores, act, d, f_i, attempt, seed, metrics):
             "attempts": [], "row_redrawn": False})
     cell["attempts"].append({
         "attempt": attempt, "seed": seed,
-        "failed_checks": sheet_qc.failures(metrics, pose=pose),
+        "failed_checks": sheet_qc.failures(metrics, pose=pose, exempt=exempt),
         "score": round(sheet_qc.score(metrics), 3),
         "metrics": {kk: (round(v, 4) if isinstance(v, float) else v)
                     for kk, v in metrics.items()},

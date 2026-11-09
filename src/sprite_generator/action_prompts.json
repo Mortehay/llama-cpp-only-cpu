@@ -583,6 +583,88 @@
           "rump settling, tail falling, hind paws planted"
         ]
       }
+    },
+    {
+      "id": "death",
+      "label": "Death",
+      "match": [
+        "death",
+        "dying",
+        "defeat",
+        "die"
+      ],
+      "_why_last": "Short keys appended last, like use_item and sway, so they cannot shadow an earlier entry. 'die' is not contained in any other action's keys.",
+      "pose_cycle": null,
+      "_why_no_pose_cycle": "Conveyor-only: poses.POSE_LIBRARY has no DEATH cycle, so the ControlNet path falls back to unposed img2img.",
+      "prompt": "struck down, collapsing to the ground, defeated, falling limp",
+      "view": "front",
+      "sheet_id": "death",
+      "sheet_label": "Death",
+      "one_shot": true,
+      "_why_one_shot": "Played ONCE and held on its last frame (atlas row `play: once`). A request for fewer frames than the list picks poses spread from the first to the LAST (actions._spread), so the held pose is always the final frame: 4 frames = poses 0,2,3,5 = struck, buckling, toppling, lying. A loop is cut short; a one-shot must not be.",
+      "qc_exempt": {
+        "checks": [
+          "facing",
+          "close_up"
+        ],
+        "from_frame": 1
+      },
+      "_why_qc_exempt": "From the first falling frame on, `facing` (head-above-hips lean vs the STANDING turnaround reference) has nothing to measure on a tilted or lying body, and `close_up` (opaque area vs that standing reference) is not a framing signal for one. BORDER STAYS ENFORCED: a body touching the left or right edge is the 'part of it cut off at the cell edge' defect, and a held last frame is the worst place for it. backdrop and identity apply as for any frame.",
+      "_why_no_ground_word": "NO POSE HERE SAYS 'ground'. The first two wordings did ('lying still on its side on the ground'), and the model PAINTED THE GROUND: measured 2026-11-09, every lying frame came back as a full scene - forest floor, rocks, sky - with backdrop_frac 0.34-0.55 against 0.08 allowed and ~0.01 on the upright frames of the same row. BiRefNet still cut the figure out, so the sheet looked fine, but with quality_checks on the redraw rounds would re-roll those frames forever - backdrop is not something a new seed fixes when the text asks for it. Same trap as 'transparent background' (CLAUDE.md): naming the thing paints it. 'lying' carries the pose without inviting a setting.",
+      "_why_front_back_fall_sideways": "Front and back cameras FALL SIDEWAYS, across the frame. The first wording had them collapse forward and lie face down, which from a head-on camera is a foreshortened body along the view axis: measured 2026-11-09 on the warrior, the 's' final frame came back SITTING and the 'n' one still KNEELING - the model will not draw what the camera cannot see. A body lying across the frame is visible from both.",
+      "_why_compact_end": "The final pose is a compact heap - on its side, knees drawn up - not a body stretched flat. Flat is the widest silhouette the action can produce and the one most likely to touch the frame edge; the sheet-wide fit is the minimum over all cells, so the widest cell shrinks every row.",
+      "frames": {
+        "side": [
+          "struck, head thrown back, chest pushed forward, both arms flung out behind",
+          "staggering backward, knees bending, one arm reaching down for balance",
+          "knees buckling, dropping onto both knees, torso slumping forward",
+          "toppling sideways from the knees, one arm reaching down low",
+          "fallen over onto its side, legs bent, body low",
+          "lying still on its side, curled, knees drawn up, head resting on one arm"
+        ],
+        "front": [
+          "struck, head snapping back, both arms flung up and out wide",
+          "swaying, knees bending, arms dropping low to the sides, body sinking",
+          "dropped onto both knees, torso upright, arms hanging limp, head bowed",
+          "slumping forward from the knees, both hands reaching down low",
+          "toppled over sideways, body tilted across the frame, one arm out",
+          "lying still on its side across the frame, knees bent, head resting on one arm"
+        ],
+        "back": [
+          "struck from behind, back arching, both arms flung up and out wide",
+          "knees bending, shoulders dropping, arms hanging loose at the sides",
+          "dropped onto both knees, back hunched, head fallen forward between the shoulders",
+          "toppling forward from the knees, back rounded, arms dropping low",
+          "toppled over sideways, back toward the camera, body tilted across the frame",
+          "lying still on its side across the frame, back toward the camera, knees bent"
+        ]
+      },
+      "frames_quadruped": {
+        "side": [
+          "struck, head thrown up, forelegs splaying, body recoiling",
+          "legs trembling and buckling, haunches sinking, head drooping",
+          "forelegs folding, chest dropped low, hind legs still standing",
+          "rolling onto its side, legs folding toward the body",
+          "lying on its side, legs bent, head low",
+          "lying still on its side, legs loose, head down flat, eyes closed"
+        ],
+        "front": [
+          "struck head on, head snapping up, forelegs splayed wide",
+          "forelegs buckling, chest sinking low, head drooping",
+          "chest lowered flat, forelegs folded under, head lowered",
+          "body tipping over onto one side, head turning away",
+          "lying on its side, legs toward the viewer",
+          "lying still on its side, legs limp, head down flat"
+        ],
+        "back": [
+          "struck from behind, rump jerking up, tail clamped down",
+          "hind legs buckling, haunches dropping, tail limp",
+          "haunches lowered, forelegs still braced, head drooping",
+          "body tipping over onto one side, tail trailing",
+          "lying on its side, back toward the camera",
+          "lying still on its side, spine curved, tail flat"
+        ]
+      }
     }
   ],
   "view_families": {

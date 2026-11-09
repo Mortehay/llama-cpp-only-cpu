@@ -202,6 +202,74 @@ def check_arm_heights(actions, advisories):
                             f"-- {pose!r}")
 
 
+KNOWN_CHECKS = ("close_up", "backdrop", "border", "facing", "identity",
+                "continuity", "framing", "top_cut")
+
+
+def check_one_shot(actions, fails):
+    """A ONE-SHOT action (death) is held on its last frame, so:
+
+    - every family's LAST pose is a lying pose, in BOTH body plans - it is
+      the frame the game shows indefinitely - and no pose says "ground",
+      which measured as painting a scene behind the body;
+    - the selection a shorter request gets still ends on that pose;
+    - its QA exemptions name real checks and never `border`: a body touching
+      the frame edge is exactly the defect a held frame must not have;
+    - its lists are at least as long as the longest looping action's, or it
+      would cap every sheet that includes it (max_frames is a MINIMUM).
+    """
+    sys.path.insert(0, "/app")
+    sys.path.insert(0, os.path.join(HERE, "..", "src", "sprite_generator"))
+    import actions as action_lib
+    longest_loop = max((len(v) for a in actions if not a.get("one_shot")
+                        for v in a["frames"].values()), default=0)
+    for a in actions:
+        if not a.get("one_shot"):
+            continue
+        sid = a.get("sheet_id", a["id"])
+        blocks = {"humanoid": a["frames"]}
+        if a.get("frames_quadruped"):
+            blocks["quadruped"] = a["frames_quadruped"]
+        for body, fams in blocks.items():
+            for fam, lst in fams.items():
+                last = lst[-1].lower()
+                if "lying" not in last:
+                    fails.append(f"{sid}/{body}/{fam}: the held LAST pose is "
+                                 f"not a lying pose -- {lst[-1]!r}")
+                # Measured 2026-11-09: 'on the ground' made the model paint a
+                # whole scene behind every lying frame (backdrop 0.34-0.55
+                # vs 0.08 allowed) - a redraw can never clear text that asks
+                # for it. See the entry's `_why_no_ground_word`.
+                grounded = [p for p in lst if "ground" in p.lower()]
+                if grounded:
+                    fails.append(f"{sid}/{body}/{fam}: names 'ground', which "
+                                 f"paints a scene -- {grounded[0]!r}")
+                if len(set(lst)) != len(lst):
+                    fails.append(f"{sid}/{body}/{fam}: repeated pose string")
+                if len(lst) < longest_loop:
+                    fails.append(f"{sid}/{body}/{fam}: {len(lst)} poses caps "
+                                 f"every sheet below {longest_loop} frames")
+                for n in range(1, len(lst) + 1):
+                    sel = action_lib._spread(lst, n)
+                    if len(sel) != n or sel[-1] != lst[-1] \
+                            or (n > 1 and sel[0] != lst[0]):
+                        fails.append(f"{sid}/{body}/{fam}: {n} frames select "
+                                     f"{sel}, which does not run first->last")
+                        break
+        rule = a.get("qc_exempt") or {}
+        bad = [c for c in rule.get("checks", []) if c not in KNOWN_CHECKS]
+        if bad:
+            fails.append(f"{sid}: qc_exempt names unknown checks {bad}")
+        if "border" in rule.get("checks", []):
+            fails.append(f"{sid}: `border` must stay enforced on a one-shot")
+        if rule.get("from_frame", 0) < 1:
+            fails.append(f"{sid}: exemptions must not cover frame 0, the "
+                         f"upright frame the facing check CAN judge")
+        print(f"  {sid}: one-shot, {len(a['frames']['side'])} poses, "
+              f"bodies {sorted(blocks)}, exempt {rule.get('checks')} from "
+              f"frame {rule.get('from_frame')}")
+
+
 def main() -> int:
     path, doc = load()
     print("pose file:", path)
@@ -220,6 +288,8 @@ def main() -> int:
     check_lengths(actions, fails)
     print("\n== 5. an arm direction carries a height (ADVISORY) ==")
     check_arm_heights(actions, advisories)
+    print("\n== 6. one-shot actions end on a held pose on the ground ==")
+    check_one_shot(actions, fails)
 
     print("\nADVISORIES:", "none" if not advisories else "")
     for a in advisories:

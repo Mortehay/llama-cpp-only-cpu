@@ -202,6 +202,7 @@ ALLOW = {
     "test-model-gateway.py": "CPU only: gateway rules",
     "test-offload-placement.py": "CPU only: placement rule vs declarations",
     "test-ref-size.py": "CPU only: patches a diffusers constant, no CUDA",
+    "test-one-shot.py": "CPU only: pose selection + sheet_qc.failures",
     "test-text-contract.py": "CPU only: text contract",
     "test-transparency-rewrite.py": "CPU only: prompt rewriting",
     "validate-actions.py": "CPU only: pose/prompt consistency (tokenizer)",

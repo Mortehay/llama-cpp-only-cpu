@@ -143,6 +143,28 @@ finished; nothing to cancel". Now:
 - `progress_msg` reads `cancelling at cell N/M`, then `cancelled during
   <stage>`.
 
+### `death` - a one-shot action, and `"play": "once"` (2026-11-09)
+
+`/api/action-catalog` lists `death` with `"one_shot": true`, `max_frames: 6`
+and `"body_plans": ["humanoid", "quadruped"]` (every action now carries
+`body_plans`). It is drawn like any action, with three differences:
+
+- **The last frame is always the held pose.** A loop asked for fewer frames
+  than its list is cut short; a one-shot is SPREAD from first to last, so
+  `frames: 4` gives poses 0, 2, 3, 5 - struck, knees buckling, toppling,
+  lying - and `frames: 1` gives the lying pose alone. Six poses, so it does
+  not cap a 6-frame sheet.
+- **The atlas row says `"play": "once"`** - exactly that key and value, on
+  every death row including mirrored ones. Play it once and hold the last
+  frame. Looping rows omit the key.
+- **QA:** from frame 1 on, `facing` and `close_up` are exempt (a lying body
+  has no head-over-hips lean and no standing area to compare); `border` stays
+  enforced - a held frame cut at the cell edge is the defect.
+
+The final pose is a compact heap on its side, not a body stretched flat: the
+sheet-wide fit is the minimum over all cells, so the widest cell would shrink
+every row.
+
 ### Where `mirrored_from` lives, and the one format trap
 
 A mirrored row (`w`, `nw`, `sw`) declares itself in three places, all written

@@ -144,6 +144,11 @@ def check_sheet_frames():
     for name in sorted(known):
         families = known[name]
         for fam, poses_ in sorted(families.items()):
+            # actions._parse keeps per-action metadata beside the families
+            # under reserved `__name__` keys (`__quadruped__` pose text,
+            # `__one_shot__`, `__qc_exempt__`); they are not view families.
+            if fam.startswith("__"):
+                continue
             if fam not in ("front", "back", "side"):
                 problems.append(f"{name}: unknown view family {fam!r}; "
                                 f"expected front, back or side")

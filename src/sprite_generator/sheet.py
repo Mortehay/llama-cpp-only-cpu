@@ -314,6 +314,15 @@ class SheetBuilder:
             motion = self.row_motion(cells, action, direction)
             if motion:
                 entry["motion"] = motion
+            # Play once and hold the last frame (death). Exactly this key and
+            # value - something2's manifest carries `play` through. Looping
+            # rows omit it, as every row did before the field existed.
+            try:
+                import actions as action_lib
+                if action_lib.one_shot(action):
+                    entry["play"] = "once"
+            except Exception:  # noqa: BLE001 - never lose an atlas row to it
+                pass
             src = self.mirrored.get(direction)
             if src:
                 # Named rather than implied. something2 mirrors in game and is
