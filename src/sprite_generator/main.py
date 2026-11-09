@@ -132,6 +132,11 @@ app.include_router(maps_router)
 from worlds import router as worlds_router
 app.include_router(worlds_router)
 
+# Animated effect sprites (projectile, burst, aura, beam): one keyframe plus
+# procedural animation, polled through the same GET /api/jobs/{id}.
+from vfx_api import router as vfx_router
+app.include_router(vfx_router)
+
 # Ensure images directory exists
 IMAGES_DIR = "/app/images"
 os.makedirs(IMAGES_DIR, exist_ok=True)

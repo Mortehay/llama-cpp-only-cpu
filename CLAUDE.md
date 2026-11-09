@@ -170,6 +170,13 @@ fragment of it.
   full list is the wrong index for a one-shot. `qc_exempt` drops `facing` and
   `close_up` from frame 1; `border` is never exempt. Atlas rows carry
   `"play": "once"`, a key something2 consumes - do not rename it.
+- **Effects (`/api/vfx`, `vfx.py`) never go through the sheet conveyor or
+  BiRefNet.** One Qwen keyframe on a FLAT background, keyed by luminance
+  (black, `additive`) or by distance from white (`alpha`, for DARK effects -
+  a luminance key makes void/shade/curse vanish), then CPU animation. After
+  keying the colour is UN-premultiplied, so brightness lives in ALPHA: any
+  "which end is brighter" logic must read alpha, not RGB (that bug was
+  caught by `make test-vfx`).
   - **Never write "ground" in a pose.** "lying ... on the ground" made the
     model paint a whole scene behind every lying frame (backdrop 0.34-0.55
     vs 0.08 allowed, upright frames ~0.01). BiRefNet hid it in the cutout,

@@ -209,6 +209,9 @@ GATED = {
     "tasks.generate_spritesheet_task": lambda a, k: _arg(a, k, 2, "llm_name"),
     "tasks.warm_model_task": lambda a, k: _arg(a, k, 0, "llm_name"),
     "tasks.build_tile_job": lambda a, k: _job_model(_arg(a, k, 0, "job_id")),
+    # The effect keyframe: one Qwen-Image picture on the persistent child,
+    # gated under spec.llm_name like a tile.
+    "tasks.build_vfx_job": lambda a, k: _job_model(_arg(a, k, 0, "job_id")),
     "maps.build_map_job": lambda a, k: _job_model(_arg(a, k, 0, "job_id")),
     "maps.resolve_map_props":
         lambda a, k: _job_model(_arg(a, k, 0, "props_job_id")),

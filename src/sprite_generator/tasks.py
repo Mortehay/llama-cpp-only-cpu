@@ -5249,7 +5249,8 @@ def _snapshot_after_task(**_):
 
 # Tasks whose first argument is a jobs-table id, so a deferral can show there.
 _JOB_ROW_TASKS = {"tasks.build_tile_job", "tasks.build_sheet_job",
-                  "maps.build_map_job", "maps.resolve_map_props"}
+                  "maps.build_map_job", "maps.resolve_map_props",
+                  "tasks.build_vfx_job"}
 
 
 @before_task_publish.connect
@@ -5743,6 +5744,111 @@ def build_tile_job(self, job_id: str):
                 progress_msg="done", sheet_path=out_path)
     logger.info("tile job %s -> %s", job_id, out_path)
     return {"path": out_path}
+
+
+@celery_app.task(bind=True, name="tasks.build_vfx_job")
+def build_vfx_job(self, job_id: str):
+    """Render one animated effect strip (POST /api/vfx).
+
+    The card is used ONCE, for the keyframe, through the same persistent
+    Qwen-Image child the A1111 facade uses; everything after is CPU
+    (vfx.build). Gated under the keyframe model's label, so it queues behind
+    a sheet and behind a gpu_claim hold like every other GPU job.
+    """
+    import vfx
+
+    with psycopg2.connect(DB_URL) as conn, conn.cursor(
+            cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute("SELECT spec, status FROM jobs WHERE id = %s::uuid",
+                    (job_id,))
+        row = cur.fetchone()
+    if not row:
+        logger.error("vfx job %s vanished before it started", job_id)
+        return {"error": "no such job"}
+    if row["status"] in ("done", "failed", "cancelled"):
+        return {"status": f"already {row['status']}", "redelivered": True}
+
+    spec = dict(row["spec"] or {})
+    kind = spec["vfx_kind"]
+    llm_name = spec.get("llm_name")
+    seed = int(spec.get("seed") or 0) or random.randint(1, 10**9)
+    started = time.time()
+    _job_update(job_id, status="running", started_at=_now(), progress_pct=5,
+                stage="keyframe", progress_msg=f"keyframe: {kind}")
+
+    refusal = _gpu_breaker_admit()
+    if refusal:
+        _job_update(job_id, status="failed", finished_at=_now(),
+                    error=refusal.get("error"))
+        return refusal
+
+    # Two attempts: a keyframe whose background is not flat is a property of
+    # the SEED (the same reasoning as the cutout retries), so one re-roll is
+    # worth its ~35 s; a second failure is reported rather than looped on.
+    key_s = cpu_s = 0.0
+    for attempt in (1, 2):
+        t0 = time.time()
+        img, err = _qwen_image(f"vfx_{job_id}", spec["keyframe_prompt"], "",
+                               llm_name, seed, "vfx keyframe")
+        key_s += time.time() - t0
+        if err:
+            msg = err.get("error", "keyframe failed")
+            if err.get("error_kind") == "vram_busy":
+                msg += " (card busy - resubmit)"
+            _job_update(job_id, status="failed", finished_at=_now(), error=msg)
+            return err
+
+        _job_update(job_id, progress_pct=70, stage="animate",
+                    progress_msg=f"animating {spec.get('frames')} frames")
+        t1 = time.time()
+        try:
+            strip, atlas, png = vfx.build(
+                img, kind=kind, frames=int(spec["frames"]),
+                size=int(spec["size"]), blend=spec["blend"],
+                colors=int(spec["colors"]), seed=seed, loop=spec.get("loop"))
+            cpu_s += time.time() - t1
+            break
+        except vfx.BackgroundError as e:
+            cpu_s += time.time() - t1
+            if attempt == 2:
+                _job_update(job_id, status="failed", finished_at=_now(),
+                            error=f"vfx: {e} (on 2 seeds)")
+                return {"error": str(e)}
+            logger.info("vfx %s: %s; re-rolling the seed", job_id, e)
+            seed = random.randint(1, 10**9)
+            _job_update(job_id, progress_pct=10, stage="keyframe",
+                        progress_msg="keyframe background not flat; new seed")
+        except ValueError as e:
+            _job_update(job_id, status="failed", finished_at=_now(),
+                        error=f"vfx: {e}")
+            return {"error": str(e)}
+
+    lora = gguf_lora(llm_name) if is_gguf(llm_name) else None
+    atlas["engine"] = {
+        "name": "qwen-image" if is_gguf(llm_name) else "diffusers",
+        "model": llm_name,
+        "steps": (lora or {}).get("steps"),
+        "seed": seed,
+        "keyframe_prompt": spec["keyframe_prompt"],
+    }
+    atlas["timing_s"] = {"keyframe": round(key_s, 1), "cpu": round(cpu_s, 1),
+                         "total": round(time.time() - started, 1)}
+
+    base = os.path.join(IMAGES_DIR, f"vfx_{job_id[:12]}")
+    with open(base + ".png", "wb") as fh:
+        fh.write(png)
+    with open(base + ".json", "w") as fh:
+        json.dump(atlas, fh, indent=2)
+    # The raw keyframe, kept for debugging a strip that looks wrong: it is
+    # the only image the model produced.
+    img.save(base + "_keyframe.png")
+
+    _job_update(job_id, status="done", finished_at=_now(), progress_pct=100,
+                stage="done", progress_msg="done", sheet_path=base + ".png",
+                atlas_path=base + ".json")
+    logger.info("vfx job %s -> %s (%s, keyframe %.1fs, cpu %.1fs)", job_id,
+                base + ".png", kind, key_s, cpu_s)
+    return {"path": base + ".png"}
 
 
 # Thirty minutes, against a longest declared command of six.

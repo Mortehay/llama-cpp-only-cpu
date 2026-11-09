@@ -143,6 +143,43 @@ finished; nothing to cancel". Now:
 - `progress_msg` reads `cancelling at cell N/M`, then `cancelled during
   <stage>`.
 
+### `/api/vfx` - animated effect sprites (2026-11-09)
+
+    POST /api/vfx  -> 202 {"job_id", "status":"queued", "kind", "cell",
+                           "strip", "estimated_seconds", "poll"}
+    then the SAME  GET /api/jobs/{id}, /api/jobs/{id}/sheet, /api/jobs/{id}/atlas
+
+Body: `prompt` (the SUBJECT only - "fire bolt", "shadow veil"; the box adds
+the framing), `kind` (`projectile | burst | aura | beam`), `frames` (1-64,
+default 8), `size` (cell side px, default 64; a beam cell is `size*4 x
+size`), `loop` (default true except burst; `burst` + `loop: true` is 422),
+`blend` (`additive` default | `alpha`), `colors` (4-64, default 16), `seed`,
+optional `name`.
+
+- **One horizontal strip of equal cells.** 422 if it would exceed 8192 x
+  2048; the PNG is brought under 600 KB by spending fewer colours (never by
+  resizing) and the job FAILS, naming the cap, if it cannot be.
+- **Projectiles and beams point RIGHT (+x)**, enforced in code (alpha
+  principal axis, denser/brighter end to the right) because the model does
+  not reliably obey "pointing right". `atlas.orientation: "right"`.
+- **Keying:** `additive` renders on black and takes alpha from luminance -
+  fire, ice, lightning, arcane. `alpha` renders on WHITE and takes alpha from
+  the distance to white - for DARK effects (void, shade, dread, curse), which
+  a luminance key would make vanish. Colour is un-premultiplied either way.
+  No BiRefNet: it snaps alpha to 0/255 and would delete the glow.
+- **Animation is procedural and deterministic in `seed`:** aura = rotate +
+  6% pulse + alpha flicker; projectile = brightness flicker + tail shimmer;
+  beam = per-column vertical jitter + flicker; burst = ease-out expand from
+  0.25 to ~1.15, fade over the last 40%, noise dissolve to empty. Loops are
+  periodic in `frames`, so the strip wraps without a seam.
+- **Atlas:** `{kind, frames, fps_hint, loop, blend, pivot{x,y}, cell{w,h},
+  strip{columns,rows}, orientation, colors, palette, png_bytes, engine{name,
+  model, steps, seed, keyframe_prompt}, timing_s{keyframe, cpu, total}}`.
+  `pivot` is the centre for aura and burst, the TAIL (left end, y 0.5) for
+  projectile and beam.
+- Keyframe model: the fast Qwen-Image lane (`VFX_MODEL` overrides), gated
+  like any job - it queues behind sheets and behind a GPU hold.
+
 ### `death` - a one-shot action, and `"play": "once"` (2026-11-09)
 
 `/api/action-catalog` lists `death` with `"one_shot": true`, `max_frames: 6`
