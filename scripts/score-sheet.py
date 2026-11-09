@@ -199,4 +199,9 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # Registered GPU work (BiRefNet on the card): shows in Activity and holds
+    # the gateway. `CLAUDE.md` used to say "not while a sheet job is on the
+    # card" - the claim now waits for the job instead of colliding with it.
+    import gpu_claim  # noqa: E402
+    with gpu_claim.claim("score-sheet", cmd=" ".join(sys.argv)):
+        sys.exit(main())

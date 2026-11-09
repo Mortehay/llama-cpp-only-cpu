@@ -1411,14 +1411,31 @@ def main():
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
 
-    {"turnaround-encode": stage_turnaround_encode,
-     "turnaround-denoise": stage_turnaround_denoise,
-     "actions-encode": stage_actions,
-     "actions-denoise": stage_actions_denoise,
-     "actions-redraw": stage_actions_redraw,
-     "explicit-encode": stage_explicit_encode,
-     "explicit-denoise": stage_explicit_denoise,
-     "compose": stage_compose}[a.stage](a)
+    run = {"turnaround-encode": stage_turnaround_encode,
+           "turnaround-denoise": stage_turnaround_denoise,
+           "actions-encode": stage_actions,
+           "actions-denoise": stage_actions_denoise,
+           "actions-redraw": stage_actions_redraw,
+           "explicit-encode": stage_explicit_encode,
+           "explicit-denoise": stage_explicit_denoise,
+           "compose": stage_compose}[a.stage]
+
+    # A HAND-RUN stage registers itself (gpu_claim): it shows in Activity and
+    # holds the gateway, so a job submitted meanwhile queues instead of
+    # landing on the card beside it. Run by the conveyor, the stage inherits
+    # GPU_CLAIMED_BY from job_runner.run_stage and the claim is a no-op - the
+    # job already owns the card. `compose` is CPU only and never claims.
+    #
+    # Per stage, so between two hand-run stages the hold lapses and a queued
+    # job may take the card first. To hold it across a whole multi-stage run,
+    # wrap the sequence: `gpu-run.py --label X -- sh -c "stage1 && stage2"`.
+    if a.stage == "compose":
+        run(a)
+        return 0
+    import gpu_claim
+    with gpu_claim.claim(f"build-sheet {a.stage}", model="qwen-image-edit",
+                         kind="sheet", cmd=" ".join(sys.argv)):
+        run(a)
     return 0
 
 

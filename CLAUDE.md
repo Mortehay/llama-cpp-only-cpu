@@ -136,6 +136,22 @@ fragment of it.
   ANSI without a BOM and a curly quote becomes a parse error).
 
 **GPU — 12 GB, and it is the binding constraint**
+- **Never run GPU work outside the gateway. Use `make gpu-run` /
+  `scripts/gpu-run.py -- CMD`, or `with gpu_claim.claim(...)` in the script**
+  (2026-11-09). A `docker exec` probe used to hold the card for 3 h while the
+  gateway and Activity both said "idle" - and a job submitted then would have
+  shared the 12 GB card with it. A claim takes a gateway HOLD (every gated job
+  defers, sync callers get 503 + `Retry-After`), waits for a running job,
+  empties the card, and shows in Activity. It fails closed. `make
+  test-gpu-claim` fails on any `scripts/*.py` that touches the GPU without
+  one. Spec: `.ai/specs/model-gateway/plan.md` ("Holds").
+  - **Do not claim from inside a gated task.** `GPU_CLAIMED_BY` marks "this
+    process already owns the card" (set by `run_stage` and on the worker
+    process itself); a claim in a task's child without it would wait forever
+    on its own parent job.
+  - **The idle banner reads the hardware now** (`gpu_state`, worker
+    `nvidia-smi` every 5 s). `busy_unregistered` means something is on the
+    card that nothing registered - find it before submitting work.
 - **Generation failing while the API answers 200? Run `make gpu-health` FIRST.**
   A faulted CUDA context in the worker produces three *different* errors
   (allocator assert at 1024, a `c10::Half` dtype error at 512, "device not

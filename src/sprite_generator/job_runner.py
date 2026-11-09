@@ -153,7 +153,15 @@ def run_stage(cmd, job_id, pct_from, pct_to, tail_lines=6, env=None,
     `env` defaults to None, which makes Popen inherit this process's
     environment - the previous behaviour. It is passed explicitly when a style
     profile has a camera to impose.
+
+    `GPU_CLAIMED_BY` is always set on the child: a stage run BY A GATED TASK
+    already owns the card through the gateway, so build-sheet.py must not take
+    a gpu_claim hold of its own - that hold would defer every other job AND
+    this one's next stage. The variable is how a hand-run stage tells itself
+    apart from a conveyor stage (see gpu_claim.py).
     """
+    env = dict(os.environ if env is None else env)
+    env["GPU_CLAIMED_BY"] = f"job:{job_id}"
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, bufsize=1,
                             env=env)

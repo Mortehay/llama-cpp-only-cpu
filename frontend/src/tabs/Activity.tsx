@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, isAudioKind } from '../api'
-import type { ActivityItem, AudioInfo, JobProgress } from '../api'
+import type { ActivityItem, AudioInfo, GpuState, JobProgress } from '../api'
 import { useAsync, usePoll } from '../hooks'
 
 const PAGE = 50
@@ -78,7 +78,7 @@ export default function Activity() {
 
       {feed.error && <div className="note err">{feed.error}</div>}
 
-      <PendingPanel active={active} />
+      <PendingPanel active={active} gpu={feed.data?.gpu} />
 
       <div className="row tight" style={{ marginBottom: 14 }}>
         {/* WHO ASKED. A dropdown of key names, not a three-value enum: the
@@ -232,13 +232,38 @@ export default function Activity() {
  * filters below on purpose: "what is the card busy with" is not a question
  * about the page you happen to be looking at.
  */
-function PendingPanel({ active }: { active: ActivityItem[] }) {
+function PendingPanel({ active, gpu }: { active: ActivityItem[]; gpu?: GpuState }) {
   if (active.length === 0) {
-    return (
-      <div className="note ok">
-        Nothing queued or running — the GPU is idle.
-      </div>
-    )
+    // "Idle" ONLY when the hardware agrees. A script outside the API used to
+    // hold the card for hours under "the GPU is idle", because this panel had
+    // nothing to go on but the rows. `unknown` (no fresh reading) is not idle.
+    if (!gpu || gpu.state === 'idle') {
+      return (
+        <div className="note ok">
+          Nothing queued or running — the GPU is idle.
+          {gpu && <span className="muted"> ({gpu.detail})</span>}
+        </div>
+      )
+    }
+    if (gpu.state === 'busy_unregistered') {
+      return (
+        <div className="note warn">
+          <strong>GPU busy, but nothing is registered.</strong> {gpu.detail}. Work
+          submitted now may share the card with it. Run scripts through{' '}
+          <code>gpu-run</code> so they show here and hold the queue.
+        </div>
+      )
+    }
+    if (gpu.state === 'unknown') {
+      return (
+        <div className="note warn">
+          Nothing queued or running here, but the GPU state is unknown — {gpu.detail}.
+        </div>
+      )
+    }
+    // held / working with no row of its own (e.g. a hold whose row is still
+    // being written): say what the gateway says.
+    return <div className="note info">{gpu.detail}</div>
   }
 
   const [head, ...rest] = active

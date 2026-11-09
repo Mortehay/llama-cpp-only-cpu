@@ -275,4 +275,9 @@ def report():
 
 
 if __name__ == "__main__":
-    {"encode": encode, "qwen": qwen, "sdxl": sdxl, "report": report}[sys.argv[1]]()
+    # Registered GPU work: shows in Activity and holds the gateway, so a
+    # job submitted meanwhile queues instead of sharing the card.
+    sys.path.insert(0, "/app")
+    import gpu_claim  # noqa: E402
+    with gpu_claim.claim("bench-qwen-image", cmd=" ".join(sys.argv)):
+        {"encode": encode, "qwen": qwen, "sdxl": sdxl, "report": report}[sys.argv[1]]()

@@ -83,6 +83,14 @@ export default function ModelGateway() {
         : 'pinned',
     )
   }
+  const hold = d?.hold ?? null
+  if (hold) {
+    badges.push(
+      `GPU held by ${hold.label}` + (hold.progress ? ` · ${hold.progress}` : ''),
+    )
+  } else if (d?.gpu?.state === 'busy_unregistered') {
+    badges.push('GPU busy · unregistered')
+  }
   if (queued) badges.push(`${queued} queued`)
   if (deferred) badges.push(`${deferred} deferred`)
 
@@ -200,6 +208,14 @@ function SwitchModal({
           {minutes(idle_s)}.
         </p>
 
+        {status.hold && (
+          <div className="note warn">
+            <strong>The GPU is held by {status.hold.label}</strong> ({status.hold.owner},{' '}
+            {mmss(status.hold.held_for_s)} so far
+            {status.hold.progress ? ` · ${status.hold.progress}` : ''}). Every job is
+            deferred until it releases the card.
+          </div>
+        )}
         {error && <div className="note err">{error}</div>}
         {conflict && (
           <div className="note warn">

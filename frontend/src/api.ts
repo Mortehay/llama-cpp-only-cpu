@@ -743,6 +743,42 @@ export interface ActivityFeed {
    * and must not share one flat list.
    */
   models: { model: string; model_kind: 'brain' | 'image'; n: number }[]
+  /** What the card is doing, from the gateway hold and the worker's nvidia-smi sample. */
+  gpu?: GpuState
+}
+
+/**
+ * A registered non-task GPU user (gpu_claim: a probe, spike or hand-run
+ * stage). While one exists every gated job is deferred.
+ */
+export interface GatewayHold {
+  token: string
+  label: string
+  owner: string
+  model: string | null
+  since: number
+  held_for_s: number
+  progress: string | null
+  pct?: number | null
+}
+
+/**
+ * `idle` is the ONLY state that may be shown as idle. `unknown` means no fresh
+ * hardware reading - never render it as idle.
+ */
+export type GpuStateName = 'held' | 'working' | 'busy_unregistered' | 'idle' | 'unknown'
+
+export interface GpuState {
+  state: GpuStateName
+  detail: string
+  sample?: {
+    used_mb: number
+    total_mb: number
+    util: number
+    util_peak: number
+    measured_s_ago: number
+  }
+  hold?: GatewayHold
 }
 
 export interface NamedEntity {
@@ -804,6 +840,9 @@ export interface GatewayChoice {
 export interface GatewayStatus {
   active: GatewayActive | null
   switching: GatewaySwitching | null
+  /** A registered script holding the card; every gated job defers meanwhile. */
+  hold?: GatewayHold | null
+  gpu?: GpuState
   pending: GatewayPending[]
   by_model: Record<string, { queued: number; running: number; deferred: number }>
   idle_s: number

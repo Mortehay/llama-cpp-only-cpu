@@ -18,7 +18,7 @@ CORE_SERVICES := db redis sprite-generator sprite-worker
 DB_PASSWORD ?= password
 DB_URL=postgresql://postgres:$(DB_PASSWORD)@127.0.0.1:5432/postgres
 
-.PHONY: turnaround3d gpu-health lan-check lan-expose test-model-gateway test-text-contract test-transparency-rewrite test-all dev build stop clean logs shell up down recreate rebuild rebuild-clean rebuild-app download sync-models models gpu-check env warm smoke test-flow require-gpu fetch-qwen turnaround pixelate check-sprite smoke-sheet sheet8 audit-refs audit-sheets audit-refs-apply key-checkerboard test-train-prep recover-cells test-split-sheets test-apply-verdicts audit-cells test-audit-mirrors-cutout test-pedestal-guard test-auth-scopes api-key test-audio-paths test-audio test-spec-fields recover-entity-refs test-maps check-artifacts test-isolate-mirrors-tasks register-entity-cutouts test-register-cutouts provision test-models-manifest models-warn compact-wsl compact-wsl-dry
+.PHONY: turnaround3d gpu-health lan-check lan-expose test-model-gateway test-text-contract test-transparency-rewrite test-all dev build stop clean logs shell up down recreate rebuild rebuild-clean rebuild-app download sync-models models gpu-check env warm smoke test-flow require-gpu fetch-qwen turnaround pixelate check-sprite smoke-sheet sheet8 audit-refs audit-sheets audit-refs-apply key-checkerboard test-train-prep recover-cells test-split-sheets test-apply-verdicts audit-cells test-audit-mirrors-cutout test-pedestal-guard test-auth-scopes api-key test-audio-paths test-audio test-spec-fields recover-entity-refs test-maps check-artifacts test-isolate-mirrors-tasks register-entity-cutouts test-register-cutouts provision test-models-manifest models-warn compact-wsl compact-wsl-dry test-gpu-claim gpu-run
 
 # Create compose/develop/.env from the example if it is missing. Every target
 # below passes --env-file, and compose aborts outright when the file is absent.
@@ -503,7 +503,8 @@ test-all:
 	         test-auth-scopes test-spec-fields test-audit-mirrors-cutout \
 	         test-pedestal-guard test-audio test-text-contract \
 	         test-qwen-vram-wait test-job-cancel test-action-poses \
-	         test-brain-vision test-engine-contract test-models-manifest; do \
+	         test-brain-vision test-engine-contract test-models-manifest \
+	         test-gpu-claim; do \
 	    printf '\n=== %s ===\n' "$$t"; \
 	    if $(MAKE) --no-print-directory $$t; then \
 	        echo "--- $$t OK"; \
@@ -625,6 +626,24 @@ test-model-gateway:
 	docker compose -f $(COMPOSE_FILE) --env-file $(ENV_FILE) run --rm \
 		--entrypoint python sprite-worker \
 		/app/scripts/test-model-gateway.py
+
+# GPU work outside the queue is registered (gpu_claim): the gateway hold
+# rules, nesting, run_stage marking, the hold's Redis scripts on a throwaway
+# key, and a guard that fails on any script touching the GPU without a claim.
+test-gpu-claim:
+	docker compose -f $(COMPOSE_FILE) --env-file $(ENV_FILE) run --rm \
+		--entrypoint python sprite-worker \
+		/app/scripts/test-gpu-claim.py
+
+# Run ANY command as registered GPU work: it shows in Activity and holds the
+# gateway, so a job submitted meanwhile queues instead of sharing the card.
+#   make gpu-run LABEL=refsize-spike CMD="python /app/scripts/probe-foo.py --x 1"
+gpu-run:
+	@test -n "$(CMD)" || { echo 'usage: make gpu-run LABEL=name CMD="python /app/scripts/..."'; exit 2; }
+	docker compose -f $(COMPOSE_FILE) --env-file $(ENV_FILE) exec -T \
+		-e GPU_CLAIM_OWNER="$${GPU_CLAIM_OWNER:-operator@$$(hostname)}" \
+		sprite-worker python /app/scripts/gpu-run.py \
+		$(if $(LABEL),--label "$(LABEL)") -- $(CMD)
 
 # Cancel stops a sheet build within one cell, not one stage (SOMET-694).
 # Drives the real run_stage loop against a fake stage; no GPU, no database.

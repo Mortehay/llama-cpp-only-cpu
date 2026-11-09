@@ -476,8 +476,24 @@ def _attach_progress(cur, rows: list[dict]) -> None:
                     "FROM sprite_images WHERE id::text = ANY(%s)", (ui_ids,))
         tasks = {t["id"]: dict(t) for t in cur.fetchall()}
 
+    # A gpu_claim row (a probe, spike or hand-run stage; gpu_claim.py) keeps
+    # its progress in its own params, since no jobs row owns it.
+    claim_ids = [r["id"] for r in live
+                 if r["source"] == "internal" and not r["job_id"]]
+    claims = {}
+    if claim_ids:
+        cur.execute("SELECT id::text AS id, params->'progress' AS p "
+                    "FROM generations WHERE id::text = ANY(%s) "
+                    "  AND params ? 'claim_token'", (claim_ids,))
+        for g in cur.fetchall():
+            p = g["p"] or {}
+            claims[g["id"]] = {"progress_pct": p.get("pct"),
+                               "progress_msg": p.get("msg"),
+                               "stage": "gpu-run"}
+
     for r in live:
-        src = jobs.get(r["job_id"]) or jobs.get(r["id"]) or tasks.get(r["id"])
+        src = (jobs.get(r["job_id"]) or jobs.get(r["id"]) or tasks.get(r["id"])
+               or claims.get(r["id"]))
         if not src:
             continue
         pct, msg = src.get("progress_pct"), src.get("progress_msg")
@@ -624,9 +640,20 @@ def list_activity(source: str | None = Query(None, description="api | internal |
         logger.exception("activity listing failed")
         raise HTTPException(status_code=503, detail=f"database error: {e}")
 
+    # What the card is doing, from the gateway's hold and the worker's
+    # hardware sample. Without it the panel said "the GPU is idle" whenever
+    # `active` was empty - which included a 3 h spike run outside the API.
+    # Never fatal: a Redis blip degrades this to "unknown", not to "idle".
+    try:
+        import model_gateway
+        gpu = model_gateway.current_gpu_state()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("activity: no GPU state: %s", e)
+        gpu = {"state": "unknown", "detail": f"gateway unreachable: {e}"}
+
     return {"total": total, "limit": limit, "offset": offset,
             "items": items, "active": active, "counts": counts,
-            "principals": principals, "models": models}
+            "principals": principals, "models": models, "gpu": gpu}
 
 
 @router.get("/api/entities")

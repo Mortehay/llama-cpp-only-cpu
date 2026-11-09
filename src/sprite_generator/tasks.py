@@ -5378,20 +5378,32 @@ def _gateway_admit(task, args, kwargs):
         return None
     model_gateway.register(tid, task.name, model)
     active, now = model_gateway.get_active(), time.time()
+    hold = model_gateway.get_hold()
     action, reason = model_gateway.decide(model, tid, active,
-                                          model_gateway.get_pending(), now)
+                                          model_gateway.get_pending(), now,
+                                          hold=hold)
     if action == "defer":
         if task.name in model_gateway.SYNC_TASKS:
             model_gateway.unregister(tid)
             return {"error": f"Model gateway: requested {model}, but {reason}.",
                     "error_kind": "model_deferred",
-                    "retry_after_s": model_gateway.retry_after_s(active, now)}
+                    "retry_after_s": model_gateway.retry_after_s(active, now,
+                                                                 hold=hold)}
         if task.request.retries == 0:
             logger.info("gateway: deferring %s %s (%s): %s", task.name, tid,
                         model, reason)
         model_gateway.mark_deferred(tid, reason)
         _note_deferred(task, args, kwargs, reason)
-        raise task.retry(countdown=model_gateway.RECHECK_S, max_retries=None)
+        # An EXPLICIT bound. `max_retries=None` here was meant as "retry
+        # forever", but Celery reads None as "use the task's default", which
+        # is 3: every job deferred longer than 3 x RECHECK_S (15 s) FAILED
+        # with MaxRetriesExceededError instead of waiting. Found 2026-11-09
+        # when a warm task submitted during a 90 s gpu_claim hold died at
+        # its fourth ask. The bound is the gateway's own horizon -
+        # PENDING_MAX_AGE_S, after which get_pending forgets the entry anyway.
+        raise task.retry(countdown=model_gateway.RECHECK_S,
+                         max_retries=(model_gateway.PENDING_MAX_AGE_S
+                                      // max(1, model_gateway.RECHECK_S)))
     if action == "switch":
         _gateway_switch(model, pinned=False)
     model_gateway.mark_running(tid)
@@ -5410,6 +5422,93 @@ def model_switch_task(model: str):
         return {"status": "superseded", "model": model}
     _gateway_switch(model, pinned=True)
     return {"status": "switched", "model": model}
+
+
+@celery_app.task(name="tasks.release_card_task")
+def release_card_task(reason: str = "a gpu_claim"):
+    """Empty the card for a registered non-task GPU user (gpu_claim).
+
+    NOT gated, deliberately: it runs while a hold is set, which defers every
+    gated task. It is the only way a script outside this process can make the
+    worker drop what it keeps resident between jobs - a warm diffusers
+    pipeline (~7 GB), a brain's llama-server, the persistent Qwen child - so
+    the script starts on the card it measured as free. Nothing is cancelled:
+    the next job reloads what it needs, which is the cost of a model switch.
+    """
+    _qwen_server_stop(f"release for {reason}")
+    _evict_pipelines(f"release for {reason}")  # also stops any brain
+    release_vram_cache(f"release for {reason}")
+    model_gateway.end_switch("", None)
+    return {"status": "released", "reason": reason}
+
+
+# --- GPU truth ----------------------------------------------------------------
+#
+# What the HARDWARE says, published for the idle banner. The gateway only knows
+# what registered with it; on 2026-11-09 a 3 h spike ran via `docker exec` and
+# every surface said "idle". nvidia-smi rather than pynvml: it is already in
+# the image and pynvml is not. NVML, not CUDA, so it creates no context and is
+# safe in this process. Guest-side under WSL2: it sees every container on this
+# distro, NOT Windows-host processes (CLAUDE.md, the 1342 vs 11601 MiB note).
+
+GPU_SAMPLE_S = int(os.environ.get("GPU_SAMPLE_S", "5"))
+_gpu_sampler_started = False
+
+
+def _read_nvidia_smi() -> dict | None:
+    import subprocess
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.used,memory.total,utilization.gpu",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5).stdout.strip()
+        used, total, util = (int(float(x)) for x in out.splitlines()[0].split(","))
+        return {"used_mb": used, "total_mb": total, "util": util}
+    except Exception as e:
+        logger.debug("gpu sampler: nvidia-smi failed: %s", e)
+        return None
+
+
+def _gpu_sampler() -> None:
+    """Every GPU_SAMPLE_S: publish the reading, keeping the PEAK utilisation
+    of the last three samples - a single sample lands between denoise steps
+    or inside a disk-bound load often enough to read 0% on a busy card."""
+    import collections
+    import gpu_claim
+    recent = collections.deque(maxlen=3)
+    last_sweep = 0.0
+    while True:
+        try:
+            s = _read_nvidia_smi()
+            if s:
+                recent.append(s["util"])
+                model_gateway.note_gpu({**s, "util_peak": max(recent)})
+            if time.time() - last_sweep > 60:
+                last_sweep = time.time()
+                gpu_claim.sweep_stale()
+        except Exception as e:  # noqa: BLE001 - a sampler must not die
+            logger.debug("gpu sampler: %s", e)
+        time.sleep(GPU_SAMPLE_S)
+
+
+@worker_ready.connect
+def _start_gpu_sampler(**_):
+    global _gpu_sampler_started
+    # Everything this process spawns runs UNDER a gated task - acestep-generate,
+    # train-lora, the build stages, the Qwen child - which already owns the
+    # card through the gateway. Marking the process means none of them takes a
+    # gpu_claim hold of its own, which would defer the very task waiting on it.
+    # A script started with `docker exec` does not inherit this (it gets the
+    # container's environment, not this process's), so it still claims.
+    import gpu_claim
+    os.environ.setdefault(gpu_claim.ENV_VAR, "celery-worker")
+    if _gpu_sampler_started:
+        return
+    import threading
+    threading.Thread(target=_gpu_sampler, name="gpu-sampler",
+                     daemon=True).start()
+    _gpu_sampler_started = True
+    logger.info("gpu sampler: publishing nvidia-smi every %ss", GPU_SAMPLE_S)
 
 
 @worker_ready.connect

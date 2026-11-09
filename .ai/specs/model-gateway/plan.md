@@ -189,3 +189,43 @@ popup shows the last measured load for that model, falling back to 10 s.
   child first in `_gateway_switch`, freeing its ~16 GiB of host RAM (measured
   19.5 -> 3.8 GB used). `QWEN_PERSISTENT=0` turns it off; the tests cover
   `warmable` and that switch.
+- **Holds: GPU work that is not a Celery task (added 2026-11-09).** A probe,
+  spike or hand-run `build-sheet.py` stage used the card while the gateway
+  and Activity both said idle (a 3 h reference-size spike, run by
+  `docker exec`). `gpu_claim.claim(label)` now takes `gw:hold` (SET NX, 60 s
+  TTL refreshed by a heartbeat), and `decide(..., hold=)` DEFERS EVERY gated
+  task while it exists - the active model's jobs included, since the holder is
+  not a model the gateway loaded. Sync callers get 503 + `Retry-After: 30`.
+  A claim waits for an already-running job to finish (never interrupts one),
+  sends the non-gated `tasks.release_card_task` so the worker drops its warm
+  pipeline / brain / Qwen child, writes a `generations` row with route
+  `internal:gpu-run:<label>` (Activity lists it as source "internal", with
+  progress from `params.progress`), and closes the row + releases the hold on
+  exit. It FAILS CLOSED: no Redis or no ledger row means the script does not
+  run.
+  - Entry points: `scripts/gpu-run.py -- CMD` / `make gpu-run`, or
+    `with gpu_claim.claim(...)` in the script's `__main__` (every GPU script
+    in `scripts/` has one; `build-sheet.py` claims per stage except
+    `compose`).
+  - Nesting: `GPU_CLAIMED_BY` in the environment means "this process already
+    owns the card". `job_runner.run_stage` sets it for conveyor stages; the
+    worker sets it on its own process at `worker_ready`, so everything a gated
+    task spawns (acestep-generate, train-lora, the Qwen child) is covered; a
+    claim sets it for its children. Backstop: a hold whose `pid` is an
+    ancestor of the caller is treated as its own. Getting this wrong
+    deadlocks a job on its own child.
+  - A killed script frees the card within the TTL; the worker's sampler marks
+    its orphaned row `failed` within a minute (`gpu_claim.sweep_stale`).
+- **Hardware truth (added 2026-11-09).** The worker samples `nvidia-smi`
+  every `GPU_SAMPLE_S` (5 s) into `gw:gpu` (the API container has no GPU, and
+  pynvml is not in the image). `model_gateway.gpu_state` turns hold + pending
+  + sample into `held | working | busy_unregistered | idle | unknown`, reported
+  by `/api/model-gateway` (`gpu`, `hold`) and `/api/activity` (`gpu`). The
+  idle banner says idle ONLY for `idle`. Busy is UTILISATION (peak of the last
+  3 samples >= `GPU_BUSY_UTIL`, 30%), not VRAM: a warm idle pipeline holds
+  ~7 GB by design. `unknown` (no sample in 30 s) is never shown as idle. Guest-
+  side only: Windows-host processes are invisible to it (CLAUDE.md).
+- **Tests:** `make test-gpu-claim` - hold rules, banner states, nesting,
+  `run_stage` marking, the hold's Lua scripts on a throwaway Redis key, and a
+  guard that fails on any `scripts/*.py` touching the GPU without
+  `gpu_claim` unless it is on the frozen, shrink-only `ALLOW` list.

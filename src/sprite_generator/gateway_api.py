@@ -64,6 +64,16 @@ def gateway_switch(req: SwitchRequest,
             raise HTTPException(status_code=400,
                                 detail=f"'{model}' is not available: {reason}")
 
+    # A HOLD refuses even a forced switch. `model_switch_task` is not gated -
+    # it loads a pipeline onto the card directly - so letting it through
+    # during a probe would put a model beside the very script the hold is
+    # protecting. Force means "defer the queue", not "share the card".
+    hold = model_gateway.get_hold()
+    if hold:
+        raise HTTPException(status_code=409, detail=(
+            f"{model_gateway.hold_reason(hold)}. No model can be switched in "
+            f"until it releases the card; jobs are deferred meanwhile."))
+
     active = model_gateway.get_active()
     pending = model_gateway.get_pending()
     if active and active.get("model") == model:

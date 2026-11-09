@@ -65,6 +65,25 @@ LOAD_S_KEY = "gw:load_s"
 # rather than computed in `status`, and `status` always says how old it is.
 CARD_KEY = "gw:card"
 
+# A HOLD: GPU work that is NOT a Celery task - a probe, a spike, a hand-run
+# build-sheet stage - registered through `gpu_claim.claim`. While it exists,
+# every gated task defers, so a job submitted mid-probe QUEUES instead of
+# landing on the card beside it (the wedge this module exists to prevent; on
+# 2026-11-09 a 3 h reference-size spike ran with the gateway and Activity both
+# reporting an idle card). A TTL, refreshed by the holder's heartbeat, means a
+# killed script frees the card within HOLD_TTL_S instead of wedging the queue.
+HOLD_KEY = "gw:hold"
+HOLD_TTL_S = int(os.environ.get("GPU_HOLD_TTL_S", "60"))
+# What the hardware says, sampled by the worker (nvidia-smi; the API container
+# has no GPU). Lets the UI say "busy" for work nothing registered.
+GPU_KEY = "gw:gpu"
+# Utilisation, in percent, above which an unregistered card counts as busy.
+# Utilisation and not VRAM: a warm, IDLE pipeline holds ~7 GB resident by
+# design, so memory alone would call every warm worker busy.
+GPU_BUSY_UTIL = int(os.environ.get("GPU_BUSY_UTIL", "30"))
+# A hardware sample older than this is not evidence of anything.
+GPU_SAMPLE_MAX_AGE_S = 30
+
 # Labels for jobs whose model is fixed by the task, not chosen by the caller.
 QWEN_EDIT = "qwen-image-edit"
 # The high-quality lane is a DIFFERENT label, not a variant of the one above,
@@ -251,13 +270,29 @@ def warmable(model: str) -> bool:
 
 # --- The rules --------------------------------------------------------------
 
+def hold_reason(hold: dict) -> str:
+    """One line naming what holds the card, for deferral messages."""
+    why = f"the GPU is held by {hold.get('label') or 'a script'}"
+    if hold.get("owner"):
+        why += f" ({hold['owner']})"
+    if hold.get("progress"):
+        why += f" - {hold['progress']}"
+    return why
+
+
 def decide(model: str, task_id: str | None, active: dict | None,
-           pending: dict, now: float, idle_s: int = IDLE_S) -> tuple[str, str | None]:
+           pending: dict, now: float, idle_s: int = IDLE_S,
+           hold: dict | None = None) -> tuple[str, str | None]:
     """("run" | "switch" | "defer", reason). Pure.
 
     `pending` maps task_id -> {"model", "queued_at"} and includes running jobs.
     `task_id` is the asking job (None for a facade asking before it queues).
+    `hold` is a registered non-task GPU user (`gpu_claim`); while one exists
+    EVERYTHING defers, including jobs for the active model - the holder is not
+    a model the gateway loaded, so "same model" says nothing about the card.
     """
+    if hold:
+        return "defer", hold_reason(hold)
     if not active or not active.get("model"):
         return "switch", None
     current = active["model"]
@@ -294,11 +329,53 @@ def decide(model: str, task_id: str | None, active: dict | None,
     return "switch", None
 
 
-def retry_after_s(active: dict | None, now: float, idle_s: int = IDLE_S) -> int:
+def retry_after_s(active: dict | None, now: float, idle_s: int = IDLE_S,
+                  hold: dict | None = None) -> int:
+    if hold:
+        # A probe has no ETA the gateway can know; ask again soon rather than
+        # promising a time.
+        return 30
     if active and active.get("pinned"):
         idle_for = now - float(active.get("last_activity") or now)
         return max(RECHECK_S, int(idle_s - idle_for) + 1)
     return 60
+
+
+def gpu_state(gpu: dict | None, hold: dict | None, pending: dict,
+              now: float, busy_util: int = GPU_BUSY_UTIL,
+              max_age_s: int = GPU_SAMPLE_MAX_AGE_S) -> dict:
+    """What the card is doing, for the idle banner. Pure.
+
+    Returns {"state", "detail"} with state one of:
+      held              a registered script holds it (gpu_claim)
+      working           a gated task is running
+      busy_unregistered nothing is registered, but the hardware is busy
+      idle              nothing registered and the hardware is quiet
+      unknown           no fresh hardware sample (worker down or not sampling)
+
+    The banner may say "idle" ONLY for `idle`. `unknown` must not be rendered
+    as idle: a missing sample is the absence of evidence, and "idle" read off
+    nothing is how the old banner came to lie.
+    """
+    used = (gpu or {}).get("used_mb")
+    mem = f", {used / 1024:.1f} GB in use" if isinstance(used, (int, float)) else ""
+    if hold:
+        return {"state": "held", "detail": hold_reason(hold)}
+    running = [p for p in pending.values() if p.get("running")]
+    if running:
+        return {"state": "working",
+                "detail": f"{len(running)} gated job(s) running{mem}"}
+    if not gpu or now - float(gpu.get("at") or 0) > max_age_s:
+        return {"state": "unknown",
+                "detail": "no recent GPU reading from the worker"}
+    util = gpu.get("util_peak")
+    if util is None:
+        util = gpu.get("util", 0)
+    if util >= busy_util:
+        return {"state": "busy_unregistered",
+                "detail": (f"GPU at {util}% with no registered work{mem} - "
+                           f"something is running outside the gateway")}
+    return {"state": "idle", "detail": f"GPU at {util}%{mem}"}
 
 
 # --- Redis shell ------------------------------------------------------------
@@ -440,13 +517,93 @@ def end_switch(model: str, load_s: float | None) -> None:
 def admit_sync(model: str) -> dict | None:
     """For a blocking facade, BEFORE it queues: None to proceed, or
     {detail, retry_after_s} for an immediate 503."""
-    active, now = get_active(), time.time()
-    action, reason = decide(model, None, active, get_pending(), now)
+    active, now, hold = get_active(), time.time(), get_hold()
+    action, reason = decide(model, None, active, get_pending(), now,
+                            hold=hold)
     if action != "defer":
         return None
     return {"detail": (f"Model gateway: requested {model}, but {reason}. "
                        f"Active model: {(active or {}).get('model')}."),
-            "retry_after_s": retry_after_s(active, now)}
+            "retry_after_s": retry_after_s(active, now, hold=hold)}
+
+
+# --- Holds (gpu_claim) -------------------------------------------------------
+#
+# Compare-the-token scripts, so a holder whose hold EXPIRED (a stalled
+# heartbeat) and was taken by someone else can neither refresh nor delete the
+# new holder's entry.
+
+_REFRESH_LUA = """
+local cur = redis.call('GET', KEYS[1])
+if not cur then return 0 end
+if cjson.decode(cur)['token'] ~= ARGV[1] then return 0 end
+redis.call('SET', KEYS[1], ARGV[2], 'EX', tonumber(ARGV[3]))
+return 1
+"""
+_RELEASE_LUA = """
+local cur = redis.call('GET', KEYS[1])
+if not cur then return 0 end
+if cjson.decode(cur)['token'] ~= ARGV[1] then return 0 end
+redis.call('DEL', KEYS[1])
+return 1
+"""
+
+
+def get_hold() -> dict | None:
+    return _load(HOLD_KEY)
+
+
+def acquire_hold(state: dict, ttl_s: int = HOLD_TTL_S) -> bool:
+    """Take the card for a non-task GPU user. False if someone holds it.
+
+    SET NX: two scripts started together cannot both believe they hold it.
+    Raises if Redis is unreachable - `gpu_claim` must fail CLOSED, because an
+    unregistered run is exactly what this exists to stop.
+    """
+    return bool(_r.set(HOLD_KEY, json.dumps(state), nx=True, ex=ttl_s))
+
+
+def refresh_hold(state: dict, ttl_s: int = HOLD_TTL_S) -> bool:
+    """Extend (and update) our hold. False means we LOST it."""
+    try:
+        return bool(_r.eval(_REFRESH_LUA, 1, HOLD_KEY, state["token"],
+                            json.dumps(state), ttl_s))
+    except Exception as e:
+        logger.warning("gateway: could not refresh hold: %s", e)
+        return False
+
+
+def release_hold(token: str) -> bool:
+    try:
+        return bool(_r.eval(_RELEASE_LUA, 1, HOLD_KEY, token))
+    except Exception as e:
+        logger.warning("gateway: could not release hold: %s", e)
+        return False
+
+
+def note_gpu(sample: dict, ttl_s: int = GPU_SAMPLE_MAX_AGE_S * 2) -> None:
+    """Publish the worker's nvidia-smi reading (see tasks._gpu_sampler)."""
+    try:
+        _r.set(GPU_KEY, json.dumps({**sample, "at": time.time()}), ex=ttl_s)
+    except Exception as e:
+        logger.debug("gateway: could not note the GPU sample: %s", e)
+
+
+def get_gpu() -> dict | None:
+    return _load(GPU_KEY)
+
+
+def current_gpu_state() -> dict:
+    """`gpu_state` over the live Redis readings, plus the raw sample."""
+    now, gpu, hold = time.time(), get_gpu(), get_hold()
+    state = gpu_state(gpu, hold, get_pending(), now)
+    if gpu:
+        state["sample"] = {**gpu,
+                           "measured_s_ago": int(now - float(gpu.get("at") or now))}
+    if hold:
+        state["hold"] = {**hold,
+                         "held_for_s": int(now - float(hold.get("since") or now))}
+    return state
 
 
 def note_card(free_mb: int, total_mb: int, holder: str,
@@ -496,10 +653,17 @@ def status() -> dict:
     if card:
         card = {**card,
                 "measured_s_ago": int(now - float(card.get("at") or now))}
+    hold = get_hold()
+    if hold:
+        hold = {**hold, "held_for_s": int(now - float(hold.get("since") or now))}
     return {
         "active": active,
         "switching": switching,
         "card": card,
+        # A registered non-task GPU user (gpu_claim), or None.
+        "hold": hold,
+        # What the hardware says, so a UI never reports idle on no evidence.
+        "gpu": current_gpu_state(),
         "pending": sorted(({"task_id": t, **p} for t, p in pending.items()),
                           key=lambda p: p.get("queued_at", 0)),
         "by_model": by_model,

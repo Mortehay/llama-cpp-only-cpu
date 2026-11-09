@@ -151,4 +151,9 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # Registered GPU work: shows in Activity and holds the gateway, so a
+    # job submitted meanwhile queues instead of sharing the card.
+    sys.path.insert(0, "/app")
+    import gpu_claim  # noqa: E402
+    with gpu_claim.claim("hq-smoke", cmd=" ".join(sys.argv)):
+        sys.exit(main())
