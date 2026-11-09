@@ -18,7 +18,7 @@ CORE_SERVICES := db redis sprite-generator sprite-worker
 DB_PASSWORD ?= password
 DB_URL=postgresql://postgres:$(DB_PASSWORD)@127.0.0.1:5432/postgres
 
-.PHONY: turnaround3d gpu-health lan-check lan-expose test-model-gateway test-text-contract test-transparency-rewrite test-all dev build stop clean logs shell up down recreate rebuild rebuild-clean rebuild-app download sync-models models gpu-check env warm smoke test-flow require-gpu fetch-qwen turnaround pixelate check-sprite smoke-sheet sheet8 audit-refs audit-sheets audit-refs-apply key-checkerboard test-train-prep recover-cells test-split-sheets test-apply-verdicts audit-cells test-audit-mirrors-cutout test-pedestal-guard test-auth-scopes api-key test-audio-paths test-audio test-spec-fields recover-entity-refs test-maps check-artifacts test-isolate-mirrors-tasks register-entity-cutouts test-register-cutouts provision test-models-manifest models-warn compact-wsl compact-wsl-dry test-gpu-claim gpu-run
+.PHONY: turnaround3d gpu-health lan-check lan-expose test-model-gateway test-text-contract test-transparency-rewrite test-all dev build stop clean logs shell up down recreate rebuild rebuild-clean rebuild-app download sync-models models gpu-check env warm smoke test-flow require-gpu fetch-qwen turnaround pixelate check-sprite smoke-sheet sheet8 audit-refs audit-sheets audit-refs-apply key-checkerboard test-train-prep recover-cells test-split-sheets test-apply-verdicts audit-cells test-audit-mirrors-cutout test-pedestal-guard test-auth-scopes api-key test-audio-paths test-audio test-spec-fields recover-entity-refs test-maps check-artifacts test-isolate-mirrors-tasks register-entity-cutouts test-register-cutouts provision test-models-manifest models-warn compact-wsl compact-wsl-dry test-gpu-claim gpu-run test-ref-size
 
 # Create compose/develop/.env from the example if it is missing. Every target
 # below passes --env-file, and compose aborts outright when the file is absent.
@@ -504,7 +504,7 @@ test-all:
 	         test-pedestal-guard test-audio test-text-contract \
 	         test-qwen-vram-wait test-job-cancel test-action-poses \
 	         test-brain-vision test-engine-contract test-models-manifest \
-	         test-gpu-claim; do \
+	         test-gpu-claim test-ref-size; do \
 	    printf '\n=== %s ===\n' "$$t"; \
 	    if $(MAKE) --no-print-directory $$t; then \
 	        echo "--- $$t OK"; \
@@ -634,6 +634,14 @@ test-gpu-claim:
 	docker compose -f $(COMPOSE_FILE) --env-file $(ENV_FILE) run --rm \
 		--entrypoint python sprite-worker \
 		/app/scripts/test-gpu-claim.py
+
+# ref_size: the reference-resolution patch sets and restores diffusers'
+# constant, the 768 default, legacy work dirs resolving to 1024, and the
+# measured estimate. CPU only.
+test-ref-size:
+	docker compose -f $(COMPOSE_FILE) --env-file $(ENV_FILE) run --rm \
+		--entrypoint python sprite-worker \
+		/app/scripts/test-ref-size.py
 
 # Run ANY command as registered GPU work: it shows in Activity and holds the
 # gateway, so a job submitted meanwhile queues instead of sharing the card.

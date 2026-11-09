@@ -188,8 +188,10 @@ GPU = re.compile(
     r"^\s*(import|from) (torch|qwen_edit|cutout|sheet_qc|tasks|comfy_client|"
     r"audio_engine|brain_engine)\b", re.M)
 
-# FROZEN. Do not add to this to make the test pass - use gpu_claim. Each entry
-# says why it must not claim.
+# Do not add to this to make the test pass - use gpu_claim. The ONLY entries
+# allowed are scripts that genuinely never touch the card (CPU-only tests
+# that import a GPU module for a pure helper) or that a gated task launches.
+# Each entry says which.
 ALLOW = {
     "acestep-generate.py": "launched by the gated audio task (owns the card)",
     "train-lora.py": "launched by the gated train_lora_job (owns the card)",
@@ -199,6 +201,7 @@ ALLOW = {
     "test-brain-vision.py": "CPU only: starts no brain",
     "test-model-gateway.py": "CPU only: gateway rules",
     "test-offload-placement.py": "CPU only: placement rule vs declarations",
+    "test-ref-size.py": "CPU only: patches a diffusers constant, no CUDA",
     "test-text-contract.py": "CPU only: text contract",
     "test-transparency-rewrite.py": "CPU only: prompt rewriting",
     "validate-actions.py": "CPU only: pose/prompt consistency (tokenizer)",

@@ -3522,6 +3522,11 @@ def build_sheet_job(self, job_id: str):
                                 if spec.get("cfg") else []),
                               *(["--quant", str(spec["quant"])]
                                 if spec.get("quant") else []),
+                              # Absent means the box default (768); the stage
+                              # resolves and RECORDS the effective size, so a
+                              # redraw weeks later renders at the same one.
+                              *(["--ref-size", str(spec["ref_size"])]
+                                if spec.get("ref_size") else []),
                               # Guidance is a STORE_TRUE flag, so absent means
                               # off and an older spec is untouched. It is
                               # passed at ENCODE because that is where the

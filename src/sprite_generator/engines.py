@@ -86,6 +86,27 @@ HQ_NEGATIVE = os.environ.get(
 # message that reads like a missing download), ComfyUI takes a name relative
 # to its models/unet directory.
 #
+# REFERENCE RESOLUTION for the diffusers lane, in px (JobSpec.ref_size).
+# diffusers' Qwen-Edit-Plus pipeline VAE-encodes each reference at 1024x1024
+# whatever the output size, so at 512 px output the reference is ~80% of the
+# tokens per step. Measured 2026-11-09 on 288 cells (warrior + wolf x 2 seeds,
+# sprite-speed-report-2026-11-09/refsize-spike/REPORT.md):
+#   1024  7.21 s/step  30.0 s/cell  warrior 14/48 flagged, painted frames
+#    768  5.28 s/step  21.8 s/cell  warrior  1/48 flagged, clean, most motion
+#    512  4.01 s/step  16.4 s/cell  wolf faced the wrong way 8/8, props lost
+# 768 is the default; 512 stays selectable only as an explicit experiment.
+# QWEN_REF_SIZE overrides the default without a deploy.
+REF_SIZES = (512, 768, 1024)
+REF_SIZE = int(os.environ.get("QWEN_REF_SIZE", "768"))
+if REF_SIZE not in REF_SIZES:
+    REF_SIZE = 768
+# Per-cell cost relative to 1024, measured on the PRODUCTION path after the
+# deploy (gpu-run, 12 cells each, default 768): 23.5 s/cell at 4 steps and
+# 46.5 at 8, against 30.4 / ~60 at 1024 - so 0.77, i.e. 1.29x faster. The
+# spike's 0.73 (21.8 s) was ~6% optimistic; 512 is scaled by the same
+# correction from its spike figure and has not been re-measured.
+REF_COST = {1024: 1.0, 768: 0.77, 512: 0.58}
+
 # `measured` is what this quant has actually been run at on this card, so a
 # caller can see why a choice costs what it costs rather than discovering it
 # from a progress bar.
@@ -276,7 +297,8 @@ def provenance(engine: str, *, steps: int | None = None,
                cfg: float | None = None, loras: list | None = None,
                model_file: str | None = None,
                precision: str | None = None,
-               body_plan: str | None = None) -> dict:
+               body_plan: str | None = None,
+               ref_size: int | None = None) -> dict:
     """What actually drew this sheet, for the atlas and the job record.
 
     The arguments exist so a caller passes the values IT used rather than the
@@ -302,6 +324,10 @@ def provenance(engine: str, *, steps: int | None = None,
                 {"name": qwen_edit.LIGHTNING_WEIGHT,
                  "scale": qwen_edit.LIGHTNING_SCALE},
             ],
+            # The reference resolution the cells were ACTUALLY rendered at
+            # (config.json's resolved value; 1024 for a sheet built before
+            # the field existed). Omitted only when a caller passes nothing.
+            **({"ref_size": int(ref_size)} if ref_size else {}),
             **_body_plan_echo(body_plan),
         }
     return {

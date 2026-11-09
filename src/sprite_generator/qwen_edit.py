@@ -958,6 +958,42 @@ def _decode_latent(vae, latents, height: int, width: int,
     return processor.postprocess(image, output_type="pil")[0]
 
 
+import contextlib  # noqa: E402 - kept beside its only user
+
+
+@contextlib.contextmanager
+def reference_area(ref_size: int | None):
+    """VAE-encode references at ref_size**2 px instead of diffusers' 1024**2.
+
+    `QwenImageEditPlusPipeline` resizes every reference to the module
+    constant VAE_IMAGE_SIZE (1024*1024) whatever the output size, so at the
+    conveyor's 512 px output the reference is ~80% of the tokens per step.
+    768 measured 1.38x faster and cleaner (engines.REF_SIZES). None leaves
+    the constant alone, which is what every caller that does not pass a size
+    gets - so this changes nothing unless asked.
+
+    Process-local and restored on exit; every conveyor stage is its own
+    process, so it cannot leak into another job. Raises if a diffusers
+    upgrade renames the constant, rather than silently rendering at 1024
+    while the atlas echoes something else.
+    """
+    if not ref_size:
+        yield
+        return
+    import diffusers.pipelines.qwenimage.pipeline_qwenimage_edit_plus as plus
+    if not hasattr(plus, "VAE_IMAGE_SIZE"):
+        raise RuntimeError(
+            "diffusers no longer exposes pipeline_qwenimage_edit_plus."
+            "VAE_IMAGE_SIZE; ref_size cannot be applied. Re-check "
+            "qwen_edit.reference_area against the installed diffusers.")
+    old = plus.VAE_IMAGE_SIZE
+    plus.VAE_IMAGE_SIZE = int(ref_size) ** 2
+    try:
+        yield
+    finally:
+        plus.VAE_IMAGE_SIZE = old
+
+
 def _as_sources(image, size: int) -> list:
     """A cell's conditioning image(s) as the list the pipeline wants.
 
@@ -1224,8 +1260,12 @@ def denoise_cells(cells: list, embeds: dict, seed: int = 0,
                   with_angles: bool = True, with_lightning: bool = True,
                   angles_scale: float = 1.0, cache_dir: str = "/models",
                   cfg_scale: float | None = None,
-                  gguf_file: str | None = None) -> dict:
+                  gguf_file: str | None = None,
+                  ref_size: int | None = None) -> dict:
     """Render every cell with ONE transformer load. Returns {key: PIL image}.
+
+    `ref_size` is the reference resolution (see `reference_area`); None keeps
+    diffusers' 1024. build-sheet passes the size recorded in config.json.
 
     `cfg_scale` overrides the module default so a single JOB can pick its own
     guidance, which is what lets a caller compare 4-step/CFG-1 against
@@ -1328,18 +1368,19 @@ def denoise_cells(cells: list, embeds: dict, seed: int = 0,
             kw["negative_prompt_embeds"] = npe.to(DEVICE_STR)
             if nmask is not None:
                 kw["negative_prompt_embeds_mask"] = nmask.to(DEVICE_STR)
-        latents[c["key"]] = pipe(
-            image=(srcs[0] if len(srcs) == 1 else srcs),
-            height=size, width=size,
-            prompt_embeds=pe.to(DEVICE_STR),
-            prompt_embeds_mask=(mask.to(DEVICE_STR)
-                                if mask is not None else None),
-            num_inference_steps=steps,
-            true_cfg_scale=cfg,
-            generator=torch.Generator(device="cpu").manual_seed(cell_seed),
-            output_type="latent",
-            **kw,
-        ).images
+        with reference_area(ref_size):
+            latents[c["key"]] = pipe(
+                image=(srcs[0] if len(srcs) == 1 else srcs),
+                height=size, width=size,
+                prompt_embeds=pe.to(DEVICE_STR),
+                prompt_embeds_mask=(mask.to(DEVICE_STR)
+                                    if mask is not None else None),
+                num_inference_steps=steps,
+                true_cfg_scale=cfg,
+                generator=torch.Generator(device="cpu").manual_seed(cell_seed),
+                output_type="latent",
+                **kw,
+            ).images
         logger.info("  denoised %d/%d  %s", i + 1, len(cells), c["key"])
 
     vae = pipe.vae

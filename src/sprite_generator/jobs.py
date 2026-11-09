@@ -300,6 +300,29 @@ class JobSpec(BaseModel):
     # caller sends.
     quant: str | None = None
 
+    # REFERENCE RESOLUTION, in px. The diffusers Qwen-Edit-Plus pipeline
+    # VAE-encodes every reference at 1024x1024 whatever the output size, so at
+    # 512 px output the reference is ~80% of the tokens per step. Measured
+    # 2026-11-09 (sprite-speed-report/refsize-spike): 768 is cleaner than 1024
+    # (warrior flagged 1/48 vs 14/48, no painted frames) and 1.29x faster in
+    # production (23.5 vs 30.4 s/cell at 4 steps);
+    # 512 flipped a profile's facing and lost props, so it is accepted only as
+    # an explicit experiment. None means the box default (engines.REF_SIZE,
+    # 768) - so a caller written before this field gets the faster default.
+    # The diffusers lane only; comfyui-hq sizes its own references.
+    ref_size: int | None = None
+
+    @field_validator("ref_size")
+    @classmethod
+    def _known_ref_size(cls, v):
+        if v is not None and v not in engines.REF_SIZES:
+            raise ValueError(
+                f"ref_size={v} is not one of "
+                f"{', '.join(map(str, engines.REF_SIZES))}. 768 is the "
+                f"measured default; 512 is faster but flipped facing and lost "
+                f"props in the 2026-11-09 spike.")
+        return v
+
     @field_validator("quant")
     @classmethod
     def _known_quant(cls, v):
@@ -359,6 +382,38 @@ class JobSpec(BaseModel):
     def cells(self) -> int:
         """Cell count, which is what actually predicts runtime."""
         return len(self.actions) * len(self.directions) * self.frames
+
+    def estimated_seconds(self) -> int:
+        """Run time on the card, MEASURED - not counting the queue ahead,
+        a model switch, or redraw rounds (quality_checks on adds 0 to +150%).
+
+        Fit 2026-11-09 on Q2_K: 7.4 s/step + 0.8 s at the 1024 reference
+        (30.4 s/cell at 4 steps, ~60 at 8, cutout included), scaled by the
+        reference's share of the tokens (engines.REF_COST: 768 x0.73). Every
+        requested direction renders a turnaround reference, but mirrored
+        western ROWS are flips, so cells count rendered directions only.
+        Calibrated on job 6262e6b5: 72 cells + 3 refs at 4 steps measured
+        2549 s, this gives 2550 s. The old `cells * 33 + 360` said 2736.
+        """
+        try:
+            from qwen_edit import MIRRORED_AZIMUTHS
+        except Exception:  # noqa: BLE001 - an estimate must never fail a submit
+            MIRRORED_AZIMUTHS = {"w": "e", "nw": "ne", "sw": "se"}
+        rendered = {MIRRORED_AZIMUTHS.get(d, d) for d in self.directions}
+        cells = len(self.actions) * len(rendered) * self.frames
+        refs = len(self.directions)
+        if self.engine == "comfyui-hq":
+            # Measured on 2 jobs only: ~190 s/cell at 6 steps, Q6_K.
+            per = 190.0 * (self.steps or engines.HQ_STEPS) / 6
+            return int(270 + (cells + refs) * per)
+        steps = self.steps or 4
+        per = (7.4 * steps + 0.8) * engines.REF_COST[
+            self.ref_size or engines.REF_SIZE]
+        if self.guidance:
+            per *= 2          # a second (negative) pass per step
+        if self.quant and engines.QUANTS.get(self.quant, {}).get("needs_offload"):
+            per *= 2.3        # group offload: 68.8 vs 30.1 s/cell measured
+        return int(270 + (cells + refs) * per)
 
 
 def _row_to_job(row) -> dict:
@@ -468,6 +523,16 @@ def create_job(spec: JobSpec, request: Request,
                    f"{engines.QUANTS[spec.quant].get('measured', '')}",
             headers={"X-Error-Kind": "engine_unavailable"})
 
+    # The reference-size patch lives in the diffusers pipeline; the HQ lane
+    # builds its own references in ComfyUI, so the field would be echoed and
+    # never applied - the same "accepted, not honoured" trap `cfg` was.
+    if spec.ref_size and spec.engine == "comfyui-hq":
+        raise HTTPException(
+            status_code=422,
+            detail="ref_size applies to the diffusers lane only; comfyui-hq "
+                   "sizes its own references. This job was NOT queued.",
+            headers={"X-Error-Kind": "unsupported_field"})
+
     if spec.engine != DEFAULT_ENGINE:
         why = engines.unavailable_reason(spec.engine)
         if why:
@@ -525,9 +590,13 @@ def create_job(spec: JobSpec, request: Request,
         "job_id": str(job_id),
         "status": "queued",
         "cells": spec.cells(),
-        # An honest estimate beats a client guessing. ~33s/cell measured, plus
-        # roughly 4 model loads at ~90s across the five stages.
-        "estimated_seconds": spec.cells() * 33 + 360,
+        # Measured, see JobSpec.estimated_seconds: card time only - no queue,
+        # no model switch, no redraw rounds.
+        "estimated_seconds": spec.estimated_seconds(),
+        # The size this job WILL render at, resolved now so a caller that
+        # omitted the field can see the default it got.
+        "ref_size": (spec.ref_size or engines.REF_SIZE
+                     if spec.engine == DEFAULT_ENGINE else None),
         "poll": f"/api/jobs/{job_id}",
     }
 

@@ -93,6 +93,31 @@ Submit body (every field optional except `concept_image`):
 }
 ```
 
+### `ref_size` - the reference resolution, default 768 (2026-11-09)
+
+Optional, `512 | 768 | 1024`, diffusers lane only (422 with
+`X-Error-Kind: unsupported_field` on `comfyui-hq`). **Omitting it gives the
+box default, 768** - so a caller written before the field exists gets the
+faster rendering too. The 202 response echoes the size the job WILL use as
+`ref_size`, and the finished atlas records the size the cells WERE drawn at as
+**`engine.ref_size`**.
+
+Why: diffusers' Qwen-Edit-Plus pipeline VAE-encoded every reference at
+1024x1024 regardless of output size. 768 was cleaner on 288 spike cells
+(warrior + wolf, 2 seeds) and, measured on the production path after the
+deploy, **23.5 s/cell at 4 steps and 46.5 at 8** (1024: 30.4 / ~60), i.e.
+1.29x faster. 512 is faster still but flipped a
+profile's facing and lost props, so it is an explicit experiment only.
+Details: `sprite-speed-report-2026-11-09/refsize-spike/REPORT.md` on the box.
+
+- A **redraw** renders at the size its sheet was built with: the effective
+  value is recorded in the work directory at encode, and a sheet built
+  before the field existed stays at 1024.
+- `estimated_seconds` is measured now (card time only - no queue, no model
+  switch, no redraw rounds): `270 + (rendered cells + references) x
+  (7.4 x steps + 0.8) x {1024: 1.0, 768: 0.77, 512: 0.58}`. Mirrored western
+  rows are not rendered, so they add a reference, not cells.
+
 ### Cancel is two-phase, and `cancelling` is a NEW status (2026-11-03)
 
 `DELETE /api/jobs/{id}` answers `{"status": "cancelling", "was_running":

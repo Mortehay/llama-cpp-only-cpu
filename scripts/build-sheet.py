@@ -294,6 +294,7 @@ def _by_check(scores) -> dict:
 def stage_turnaround_encode(a):
     import torch
 
+    import engines
     import qwen_edit
 
     os.makedirs(a.work, exist_ok=True)
@@ -373,7 +374,14 @@ def stage_turnaround_encode(a):
                    # same reason: a redraw must re-render at the settings the
                    # sheet was built with, not at whatever the box's env says
                    # weeks later. None means "the engine's default".
-                   "steps": a.steps, "cfg": a.cfg, "quant": a.quant}, f, indent=2)
+                   "steps": a.steps, "cfg": a.cfg, "quant": a.quant,
+                   # RESOLVED here and never None for a new sheet, so the
+                   # atlas echo and every later redraw use the size these
+                   # cells were drawn at, whatever the default becomes.
+                   # None on the HQ lane, which sizes its own references.
+                   "ref_size": ((a.ref_size or engines.REF_SIZE)
+                                if a.engine == "diffusers" else None)},
+                  f, indent=2)
     log.info("encoded %d direction prompt(s)%s", len(cells),
              f" (steps={a.steps}, cfg={a.cfg})"
              if (a.steps or a.cfg) else "")
@@ -419,7 +427,8 @@ def stage_turnaround_denoise(a):
         cells, torch.load(_embeds_path(a.work, "turn")),
         seed=cfg["seed"], size=cfg["size"], with_angles=True, angles_scale=1.0,
         steps=_sampling(cfg)[0], cfg_scale=_sampling(cfg)[1],
-            gguf_file=_quant_file(cfg))
+            gguf_file=_quant_file(cfg),
+            ref_size=_ref_size(cfg))
 
     # Flip the mirror-sourced directions back exactly once, here, so that
     # everything downstream - the action stage, compose, the atlas - sees a
@@ -501,6 +510,18 @@ def _sampling(cfg, engine=None):
     steps = cfg.get("steps") or d_steps
     scale = cfg.get("cfg") or d_cfg
     return int(steps), float(scale)
+
+
+def _ref_size(cfg):
+    """The reference resolution this work directory renders at.
+
+    The value RECORDED at turnaround-encode, so a redraw weeks later matches
+    the cells around it even if QWEN_REF_SIZE changed since. A work directory
+    with no field predates it and was drawn at diffusers' 1024 - so 1024,
+    NOT today's default: a redraw at 768 inside a 1024 sheet would mix two
+    renderings in one row.
+    """
+    return cfg.get("ref_size") or 1024
 
 
 def _quant_file(cfg, engine=None):
@@ -792,7 +813,8 @@ def stage_actions_denoise(a):
             cells, torch.load(_embeds_path(a.work, "act")), seed=cfg["seed"],
             size=cfg["size"], with_angles=True, angles_scale=a.angles_scale,
             steps=_sampling(cfg)[0], cfg_scale=_sampling(cfg)[1],
-            gguf_file=_quant_file(cfg))
+            gguf_file=_quant_file(cfg),
+            ref_size=_ref_size(cfg))
 
     # No flip here: _action_cell does not mirror. compose flips whole rows.
     scores = _load_scores(a.work, cfg)
@@ -999,7 +1021,8 @@ def stage_explicit_denoise(a):
             seed=cfg["seed"], size=cfg["size"], with_angles=True,
             angles_scale=a.angles_scale,
             steps=_sampling(cfg)[0], cfg_scale=_sampling(cfg)[1],
-            gguf_file=_quant_file(cfg))
+            gguf_file=_quant_file(cfg),
+            ref_size=_ref_size(cfg))
 
     for c in cells:
         act, d, f_i = c["action"], c["direction"], c["frame"]
@@ -1119,7 +1142,8 @@ def stage_actions_redraw(a):
             cells, embeds, seed=cfg["seed"], size=cfg["size"],
             with_angles=True, angles_scale=a.angles_scale,
             steps=_sampling(cfg)[0], cfg_scale=_sampling(cfg)[1],
-            gguf_file=_quant_file(cfg))
+            gguf_file=_quant_file(cfg),
+            ref_size=_ref_size(cfg))
 
     kept = 0
     for c in cells:
@@ -1245,6 +1269,7 @@ def stage_compose(a):
     _q = cfg.get("quant")
     prov = engines.provenance(
         eng, steps=_s, cfg=_c, body_plan=cfg.get("body_plan"),
+        ref_size=(_ref_size(cfg) if eng == "diffusers" else None),
         model_file=(_quant_file(cfg, eng) or None),
         precision=(engines.QUANTS[_q]["precision"] if _q else None),
         loras=([{"name": engines.HQ_ANGLES_LORA,
@@ -1344,6 +1369,10 @@ def main():
     te.add_argument("--cfg", type=float, default=None,
                     help="true CFG scale; >1.0 enables the negative prompt "
                          "and DOUBLES the cost per step")
+    te.add_argument("--ref-size", type=int, default=None,
+                    choices=(512, 768, 1024),
+                    help="reference resolution in px; omit for the box "
+                         "default (engines.REF_SIZE, 768)")
     te.add_argument("--quant", default=None,
                     help="weight quant BY NAME (engines.QUANTS); omit for "
                          "the engine default")

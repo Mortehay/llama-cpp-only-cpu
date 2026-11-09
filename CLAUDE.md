@@ -152,6 +152,16 @@ fragment of it.
   - **The idle banner reads the hardware now** (`gpu_state`, worker
     `nvidia-smi` every 5 s). `busy_unregistered` means something is on the
     card that nothing registered - find it before submitting work.
+- **References render at 768, not 1024, by default (`ref_size`, 2026-11-09).**
+  diffusers' Qwen-Edit-Plus pipeline VAE-encodes each reference at
+  `VAE_IMAGE_SIZE` = 1024*1024 whatever the output size - ~80% of the tokens
+  at 512 px output, which is why a SMALLER OUTPUT barely sped anything up
+  (384 px: -11%, and it froze the walk). `qwen_edit.reference_area` patches
+  the constant per call. 768 is cleaner and 1.29x faster in production (23.5
+  vs 30.4 s/cell at 4 steps; the spike's 1.38x was optimistic); 512 flipped a
+  wolf's facing 8/8 and lost props - do not make it the default. A work dir
+  with no recorded `ref_size` is legacy and stays 1024 (`build-sheet
+  _ref_size`). Report: `C:\Users\linuser\sprite-speed-report-2026-11-09\`.
 - **Generation failing while the API answers 200? Run `make gpu-health` FIRST.**
   A faulted CUDA context in the worker produces three *different* errors
   (allocator assert at 1024, a `c10::Half` dtype error at 512, "device not
