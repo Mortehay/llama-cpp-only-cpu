@@ -98,7 +98,8 @@ check("burst: the last frame is near-empty", last < 0.05 * first,
 
 # --- 5. build ------------------------------------------------------------------
 for kind, size, frames in (("aura", 64, 8), ("projectile", 48, 6),
-                           ("burst", 64, 10), ("beam", 32, 8)):
+                           ("burst", 64, 10), ("beam", 32, 8),
+                           ("shell", 96, 8), ("slash", 64, 6)):
     strip, atlas, png = vfx.build(ring, kind=kind, frames=frames, size=size,
                                   blend="additive", colors=16, seed=7)
     cw, ch = vfx.cell_size(kind, size)
@@ -107,15 +108,83 @@ for kind, size, frames in (("aura", 64, 8), ("projectile", 48, 6),
     check(f"{kind}: atlas has frames/fps_hint/loop/blend/pivot/cell",
           {"frames", "fps_hint", "loop", "blend", "pivot", "cell"} <= set(atlas)
           and atlas["cell"] == {"w": cw, "h": ch} and atlas["frames"] == frames)
-    check(f"{kind}: loop flag is {kind != 'burst'}",
-          atlas["loop"] is (kind != "burst"))
+    want_loop = kind not in vfx.ONE_SHOT
+    check(f"{kind}: loop flag is {want_loop}", atlas["loop"] is want_loop)
     check(f"{kind}: PNG under the cap and decodable",
           len(png) <= vfx.MAX_PNG_BYTES
           and Image.open(io.BytesIO(png)).size == strip.size, f"{len(png)} B")
-    if kind in ("projectile", "beam"):
+    if kind in vfx.ORIENTED:
         check(f"{kind}: pivot is the tail (left), orientation right",
               atlas["pivot"]["x"] < 0.5 and atlas["orientation"] == "right",
               str(atlas["pivot"]))
+
+    if kind == "shell":
+        check("shell: the cell is 2:3, size is the height",
+              (cw, ch) == (64, 96), f"{cw}x{ch}")
+        check("shell: pivot is the centre",
+              atlas["pivot"] == {"x": 0.5, "y": 0.5}, str(atlas["pivot"]))
+
+# --- shell: upright, hollow, outline fixed --------------------------------------
+oval = canvas((0, 0, 0))
+ImageDraw.Draw(oval).ellipse((150, 60, 362, 452), outline=(90, 170, 255),
+                             width=26)
+# A translucent veil across the middle, as "a barrier of shield plates" may
+# come back: allowed (under the guard), but thinned so the body shows through.
+ImageDraw.Draw(oval).ellipse((190, 110, 322, 402), fill=(40, 70, 110))
+sframes = vfx.animate(vfx._hollow(vfx.fit_shell(vfx.crop(vfx.key(oval, "additive")),
+                                                64, 96, 0.94)),
+                      "shell", 8, seed=5, count=9)
+check("shell: frame 8 of a period-8 loop equals frame 0 (seamless)",
+      np.array_equal(np.asarray(sframes[0]), np.asarray(sframes[8])))
+masks = [np.asarray(f)[..., 3] > 0 for f in sframes[:8]]
+check("shell: the outline does not move (same opaque pixels every frame)",
+      all(np.array_equal(masks[0], m) for m in masks[1:]))
+strip, atlas, _ = vfx.build(oval, kind="shell", frames=8, size=96,
+                            blend="additive", colors=16, seed=5)
+sa = np.asarray(strip)[..., 3].astype(np.float32)[:, :64]
+centre = sa[38:58, 24:40].mean()
+rim = sa.max()
+check("shell: the middle is see-through (<= 25% of the rim's alpha)",
+      centre <= 0.25 * rim, f"centre {centre:.0f} vs rim {rim:.0f}")
+check("shell: atlas reports the raw centre alpha",
+      0 < atlas.get("centre_alpha_raw", -1) <= vfx.SHELL_FILLED_MAX,
+      str(atlas.get("centre_alpha_raw")))
+solid = canvas((0, 0, 0))
+ImageDraw.Draw(solid).ellipse((150, 60, 362, 452), fill=(200, 160, 90))
+try:
+    vfx.build(solid, kind="shell", frames=4, size=96, blend="additive",
+              colors=16, seed=1)
+    check("shell: a solid-middle keyframe (a painted figure) is refused", False)
+except vfx.FilledShellError as e:
+    check("shell: a solid-middle keyframe (a painted figure) is refused",
+          isinstance(e, vfx.BackgroundError), str(e)[:70])
+
+# --- slash: crescent turned to bulge right, one swing, ends empty ---------------
+cres = canvas((0, 0, 0))
+# A crescent bulging to the upper-LEFT: arc of a circle centred bottom-right.
+ImageDraw.Draw(cres).arc((60, 60, 452, 452), start=150, end=300,
+                         fill=(255, 240, 200), width=30)
+o = vfx.orient_crescent(vfx.crop(vfx.key(cres, "additive")))
+ang = vfx.principal_angle(o)
+check("slash: the chord is vertical after orient_crescent",
+      abs(abs(ang) - 90) < 10, f"{ang:.1f} deg")
+oa = np.asarray(o)[..., 3] > 12
+check("slash: the arc bulges RIGHT (shape centroid right of the box centre)",
+      np.nonzero(oa)[1].mean() > o.width / 2,
+      f"{np.nonzero(oa)[1].mean():.0f} of {o.width}")
+sbase = vfx.fit(o, 64, 64, 0.9)
+sl = [np.asarray(f)[..., 3].sum() for f in vfx.animate(sbase, "slash", 8, 2)]
+full = np.asarray(sbase)[..., 3].sum()
+check("slash: the swing ends empty", sl[-1] < 0.02 * full,
+      f"{sl[-1] / full:.3f}")
+check("slash: mid-swing shows most of the arc", max(sl) > 0.6 * full,
+      f"{max(sl) / full:.2f}")
+top_first = np.asarray(vfx.animate(sbase, "slash", 8, 2)[0])[..., 3]
+check("slash: it sweeps top to bottom (frame 0 has more top than bottom)",
+      top_first[:32].sum() > top_first[32:].sum())
+one = vfx.animate(sbase, "slash", 1, 2)
+check("slash: a 1-frame slash is the whole arc",
+      np.array_equal(np.asarray(one[0]), np.asarray(sbase)))
 
 # Noise INSIDE a black border: the border keeps the background guard happy,
 # so this exercises the PNG cap rather than the guard.
@@ -183,7 +252,11 @@ for bad, why in (({"prompt": "fire", "kind": "bolt"}, "unknown kind"),
 for spec, why in ((vfx_api.VfxSpec(prompt="arcane", kind="beam", size=128,
                                    frames=20), "a 10240 px wide strip"),
                   (vfx_api.VfxSpec(prompt="fire", kind="burst", loop=True),
-                   "a looping burst")):
+                   "a looping burst"),
+                  (vfx_api.VfxSpec(prompt="steel", kind="slash", loop=True),
+                   "a looping slash"),
+                  (vfx_api.VfxSpec(prompt="ice", kind="shell", loop=False),
+                   "a one-shot shell")):
     try:
         vfx_api.validate(spec)
         check(f"422 for {why}", False)

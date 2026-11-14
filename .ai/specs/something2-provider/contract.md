@@ -150,7 +150,8 @@ finished; nothing to cancel". Now:
     then the SAME  GET /api/jobs/{id}, /api/jobs/{id}/sheet, /api/jobs/{id}/atlas
 
 Body: `prompt` (the SUBJECT only - "fire bolt", "shadow veil"; the box adds
-the framing), `kind` (`projectile | burst | aura | beam`), `frames` (1-64,
+the framing), `kind` (`projectile | burst | aura | beam | shell | slash`),
+`frames` (1-64,
 default 8), `size` (cell side px, default 64; a beam cell is `size*4 x
 size`), `loop` (default true except burst; `burst` + `loop: true` is 422),
 `blend` (`additive` default | `alpha`), `colors` (4-64, default 16), `seed`,
@@ -179,6 +180,31 @@ optional `name`.
   projectile and beam.
 - Keyframe model: the fast Qwen-Image lane (`VFX_MODEL` overrides), gated
   like any job - it queues behind sheets and behind a GPU hold.
+
+#### `shell` and `slash` (2026-11-14)
+
+- **`shell`** - a buff drawn AROUND a standing character (Shield Wall, Ice
+  Armor, Barkskin). Cell is **`round(size*2/3)` wide x `size` high** (size
+  128 -> 85x128), pivot the centre `{0.5, 0.5}`, `orientation: null`. Always
+  loops: `loop: false` is 422. **No geometry moves** - the outline is fixed
+  to the character across every frame; the animation is a pulse, a bright
+  band rising through it and a faint flicker. The keyframe is stretched to
+  fill the 2:3 cell, at most 1.35x out of its own aspect.
+  - **The middle is see-through by construction, not by request.** The raw
+    keyframe's mean alpha inside half its radius is measured: above 0.50 it
+    is refused as solid (the model painted a figure or a filled blob) and
+    the seed is re-rolled once, as for a non-flat background. Whatever
+    passes is then thinned by a soft elliptical mask to 15% of its alpha in
+    the middle (full strength from 95% of the radius out). The measured raw
+    value is returned as `atlas.centre_alpha_raw`.
+- **`slash`** - a one-shot melee swing. Square cell, `orientation: "right"`
+  (the arc bulges toward +x; the game rotates it to the aim), pivot the LEFT
+  end at y 0.5 - the swinging body, like a projectile's tail. Never loops:
+  `loop: true` is 422. One swing top to bottom: the arc is revealed past a
+  bright leading edge over the first half, then erased from where it started;
+  the last frame is empty. `frames: 1` returns the whole arc. `fps_hint` 16.
+- Neither kind rotates the picture in-plane. (`aura` still does - it is a
+  top-down ring.)
 
 ### `death` - a one-shot action, and `"play": "once"` (2026-11-09)
 

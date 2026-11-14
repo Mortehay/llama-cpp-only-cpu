@@ -12,9 +12,12 @@ effect is ONE generated keyframe plus deterministic CPU animation:
      BiRefNet;
   3. projectile and beam are rotated so their long axis points RIGHT (+x),
      brighter end (the head) to the right - the game rotates them to the aim,
-     and a model asked for "pointing right" does not reliably obey;
-  4. one of four animators, seeded, with loops periodic in the frame count so
-     frame N would equal frame 0 (seamless by construction);
+     and a model asked for "pointing right" does not reliably obey. A slash
+     is turned so its arc bulges right. A shell (drawn AROUND a standing
+     character) is refused if its middle is solid and thinned there anyway;
+  4. one animator per kind, seeded, with loops periodic in the frame count so
+     frame N would equal frame 0 (seamless by construction). The shell
+     animator moves no geometry - its outline stays on the character;
   5. one shared palette for the whole strip, alpha quantised to a few levels,
      and the PNG kept under the size cap something2 accepts.
 
@@ -30,8 +33,14 @@ import math
 import numpy as np
 from PIL import Image
 
-KINDS = ("projectile", "burst", "aura", "beam")
+KINDS = ("projectile", "burst", "aura", "beam", "shell", "slash")
 BLENDS = ("additive", "alpha")
+# Kinds whose loop flag is fixed by what they ARE: a loop request that
+# contradicts it is a 422 at the API, not a silent override.
+ONE_SHOT = ("burst", "slash")
+ALWAYS_LOOPS = ("shell",)
+# Kinds turned to point RIGHT (+x) in code, pivot at their left end.
+ORIENTED = ("projectile", "beam", "slash")
 # something2's limits (2026-11-09).
 MAX_FRAMES = 64
 MAX_W, MAX_H = 8192, 2048
@@ -42,19 +51,32 @@ ALPHA_FLOOR = 0.06
 # Soft alpha is kept (glows need it) but stepped, which keeps the PNG small
 # and the look pixel-art rather than airbrushed.
 ALPHA_LEVELS = 8
-FPS_HINT = {"projectile": 12, "burst": 14, "aura": 10, "beam": 12}
+FPS_HINT = {"projectile": 12, "burst": 14, "aura": 10, "beam": 12,
+            "shell": 10, "slash": 16}
 LOOPS_BY_DEFAULT = {"projectile": True, "burst": False, "aura": True,
-                    "beam": True}
+                    "beam": True, "shell": True, "slash": False}
 
 
 class BackgroundError(ValueError):
-    """The keyframe's background is not the flat colour the key needs.
+    """The keyframe cannot be keyed into this kind as rendered.
     A property of the SEED, so the task re-rolls once before failing."""
 
 
+class FilledShellError(BackgroundError):
+    """A shell keyframe whose middle is solid - the model painted a figure
+    (or a filled blob) where the character must show through. Subclasses
+    BackgroundError so the worker's existing one-re-roll path covers it."""
+
+
 def cell_size(kind: str, size: int) -> tuple[int, int]:
-    """Square cells, except a beam, which is a horizontal segment (4:1)."""
-    return (size * 4, size) if kind == "beam" else (size, size)
+    """(w, h). Square, except a beam (a horizontal 4:1 segment) and a shell
+    (an upright 2:3 cell drawn around a standing figure; `size` is its
+    HEIGHT)."""
+    if kind == "beam":
+        return size * 4, size
+    if kind == "shell":
+        return max(1, round(size * 2 / 3)), size
+    return size, size
 
 
 def keyframe_prompt(kind: str, subject: str, blend: str) -> str:
@@ -77,6 +99,15 @@ def keyframe_prompt(kind: str, subject: str, blend: str) -> str:
                  f"an empty center, seen from above, centered"),
         "burst": (f"a {subject} explosion burst radiating outward from the "
                   f"center, centered"),
+        # "empty" and "hollow" rather than "no figure": a negation asks for
+        # the thing it names. The hollow is also enforced in code (_hollow).
+        # Subject first, shape as a clause: callers send whole phrases ("a
+        # translucent blue barrier of overlapping shield plates").
+        "shell": (f"{subject}, forming a tall upright oval shell of glowing "
+                  f"energy, hollow, its outline enclosing an empty dark "
+                  f"space, front view, centered"),
+        "slash": (f"a single {subject} slash, a curved crescent swoosh arc "
+                  f"of a sword swing, bulging to the right, centered"),
     }[kind]
     return f"{body}, pixel art game visual effect sprite, {bg}"
 
@@ -192,6 +223,86 @@ def orient_right(img: Image.Image) -> Image.Image:
     return out
 
 
+def orient_crescent(img: Image.Image) -> Image.Image:
+    """A slash: chord vertical, the arc bulging RIGHT (+x).
+
+    A crescent's long principal axis is its chord (a half-circle arc has
+    about 5x the variance along the chord), so that is turned vertical. The
+    bulge side is where the mass is: an arc whose tips sit at the left of its
+    box has its shape centroid right of the box centre (2/pi of the radius
+    for a half circle), so a centroid left of centre means flip.
+    """
+    ang = principal_angle(img)
+    out = crop(img.rotate(ang - 90.0, resample=Image.BICUBIC, expand=True))
+    shape = (_alpha(out) > 0.05).astype(np.float32)
+    if shape.sum() > 0:
+        cx = (shape * np.arange(out.width)[None, :]).sum() / shape.sum()
+        if cx < out.width / 2:
+            out = out.transpose(Image.FLIP_LEFT_RIGHT)
+    return out
+
+
+# --- shells --------------------------------------------------------------------
+# A shell is drawn around a standing character, so its middle must let the
+# character through. The model is asked for a hollow, but that is a request,
+# not a guarantee: the middle is measured (a solid middle is refused and
+# re-rolled) and then thinned by a soft elliptical mask whatever came back.
+
+SHELL_FILLED_MAX = 0.50   # raw mean alpha inside r < 0.5 that reads as solid
+SHELL_CENTRE_KEEP = 0.15  # what the hollow mask leaves at the very centre
+SHELL_INNER_R = 0.55      # mask is SHELL_CENTRE_KEEP inside this radius...
+SHELL_OUTER_R = 0.95      # ...and 1.0 from this radius out (of the half-box)
+
+
+def _ellipse_r(h: int, w: int, box=None) -> np.ndarray:
+    """Normalised elliptical radius of every pixel: 1.0 on the ellipse
+    inscribed in `box` (x0, y0, x1, y1; default the whole image)."""
+    x0, y0, x1, y1 = box or (0, 0, w, h)
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    rx, ry = max(1.0, (x1 - x0) / 2), max(1.0, (y1 - y0) / 2)
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    return np.sqrt(((xx + 0.5 - cx) / rx) ** 2 + ((yy + 0.5 - cy) / ry) ** 2)
+
+
+def shell_centre_alpha(sprite: Image.Image) -> float:
+    """Mean alpha inside half the radius of the cropped sprite's ellipse."""
+    a = _alpha(sprite)
+    r = _ellipse_r(*a.shape)
+    inner = r < 0.5
+    return float(a[inner].mean()) if inner.any() else 0.0
+
+
+def _hollow(cell: Image.Image) -> Image.Image:
+    """Thin the middle of a placed shell so the character shows through."""
+    a = _alpha(cell)
+    ys, xs = np.nonzero(a > 0.05)
+    if not len(xs):
+        return cell
+    r = _ellipse_r(*a.shape, (xs.min(), ys.min(), xs.max() + 1, ys.max() + 1))
+    t = np.clip((r - SHELL_INNER_R) / (SHELL_OUTER_R - SHELL_INNER_R), 0, 1)
+    t = t * t * (3 - 2 * t)                                   # smoothstep
+    return _mul_alpha(cell, SHELL_CENTRE_KEEP + (1 - SHELL_CENTRE_KEEP) * t)
+
+
+# Distortion allowed when a shell is stretched to the 2:3 cell. The game
+# draws every shell around the same figure box, so it should fill the cell
+# consistently - but a round keyframe stretched to an oval past this ratio
+# starts to look squashed.
+SHELL_MAX_STRETCH = 1.35
+
+
+def fit_shell(img: Image.Image, cw: int, ch: int, fill: float) -> Image.Image:
+    sx, sy = cw * fill / img.width, ch * fill / img.height
+    sx = min(sx, sy * SHELL_MAX_STRETCH)
+    sy = min(sy, sx * SHELL_MAX_STRETCH)
+    w, h = max(1, round(img.width * sx)), max(1, round(img.height * sy))
+    small = img.resize((min(w, cw), min(h, ch)), Image.LANCZOS)
+    cell = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    cell.alpha_composite(small, ((cw - small.width) // 2,
+                                 (ch - small.height) // 2))
+    return cell
+
+
 # --- placing -----------------------------------------------------------------
 
 def fit(img: Image.Image, cw: int, ch: int, fill: float) -> Image.Image:
@@ -295,6 +406,52 @@ def animate(base: Image.Image, kind: str, n: int, seed: int,
             keep = (noise >= max(0.0, (t - 0.5) / 0.5)).astype(np.float32)
             f = _mul_alpha(f, fade * keep)
             frames.append(f)
+    elif kind == "shell":
+        # NO geometry moves: the outline is fixed to the character it wraps.
+        # A slow pulse, a bright band rising through it, a faint flicker.
+        arr0 = np.asarray(base).astype(np.float32)
+        yy = (np.arange(ch, dtype=np.float32)[:, None] + 0.5) / ch
+        for i in range(count):
+            # cos(2 pi (y + i/n)) peaks at y = -i/n (mod 1): it rises.
+            band = (0.5 + 0.5 * np.cos(2 * math.pi * (yy + i / n))) ** 4
+            pulse = 0.82 + 0.18 * (0.5 + 0.5 * _phase(i, n, 1, offs[0]))
+            flick = 1.0 + 0.05 * _phase(i, n, 3, offs[1])
+            arr = arr0.copy()
+            arr[..., 3] = np.clip(arr0[..., 3] * pulse * flick
+                                  * (0.85 + 0.35 * band), 0, 255)
+            arr[..., :3] = np.clip(arr0[..., :3] * (1.0 + 0.18 * band)[..., None],
+                                   0, 255)
+            frames.append(Image.fromarray(arr.round().astype(np.uint8), "RGBA"))
+    elif kind == "slash":
+        # One swing, top to bottom, around the arc's centre of curvature
+        # (the left middle of its box - the tips sit at the left): the arc is
+        # revealed past a bright leading edge, then erased from where it
+        # started, and the last frame is empty.
+        arr0 = np.asarray(base).astype(np.float32)
+        a0 = arr0[..., 3]
+        cols = np.nonzero(a0.max(axis=0) > 0)[0]
+        cx = float(cols.min()) if len(cols) else 0.0
+        yy, xx = np.mgrid[0:ch, 0:cw].astype(np.float32)
+        theta = np.arctan2(yy + 0.5 - ch / 2, np.maximum(xx + 0.5 - cx, 0.5))
+        u = (theta + math.pi / 2) / math.pi            # 0 at top, 1 at bottom
+        for i in range(count):
+            if n == 1:
+                frames.append(base.copy())
+                continue
+            t = min(1.0, (i + 1) / n)
+            head = 1.15 * (1 - (1 - min(1.0, t / 0.5)) ** 2)  # ease-out
+            tail = 1.2 * max(0.0, (t - 0.45) / 0.55)
+            if tail <= 0:
+                shown = np.clip((head - u) / 0.12, 0, 1)
+            else:
+                shown = np.clip((head - u) / 0.12, 0, 1) * np.clip(
+                    (u - tail) / 0.12, 0, 1)
+            edge = np.exp(-((head - u) / 0.07) ** 2) if t < 0.55 else 0.0
+            arr = arr0.copy()
+            arr[..., 3] = np.clip(a0 * shown, 0, 255)
+            arr[..., :3] = np.clip(arr0[..., :3] * (1.0 + 0.5 * edge)[..., None]
+                                   if t < 0.55 else arr0[..., :3], 0, 255)
+            frames.append(Image.fromarray(arr.round().astype(np.uint8), "RGBA"))
     else:
         raise ValueError(f"unknown kind {kind!r}")
     return frames
@@ -334,6 +491,10 @@ def build(keyframe: Image.Image, *, kind: str, frames: int, size: int,
     if frames * cw > MAX_W or ch > MAX_H:
         raise ValueError(f"strip {frames * cw}x{ch} exceeds {MAX_W}x{MAX_H}")
     loop = LOOPS_BY_DEFAULT[kind] if loop is None else bool(loop)
+    if loop and kind in ONE_SHOT:
+        raise ValueError(f"a {kind} is one-shot; it cannot loop")
+    if not loop and kind in ALWAYS_LOOPS:
+        raise ValueError(f"a {kind} is a held loop; it cannot be one-shot")
 
     ok, measured = background_ok(keyframe, blend, kind)
     if not ok:
@@ -344,8 +505,18 @@ def build(keyframe: Image.Image, *, kind: str, frames: int, size: int,
             f"part of the effect")
 
     sprite = crop(key(keyframe, blend))
+    centre_alpha = None
+    if kind == "shell":
+        centre_alpha = shell_centre_alpha(sprite)
+        if centre_alpha > SHELL_FILLED_MAX:
+            raise FilledShellError(
+                f"the shell keyframe is solid in the middle (mean alpha "
+                f"{centre_alpha:.2f} > {SHELL_FILLED_MAX}); it would cover "
+                f"the character")
     if kind in ("projectile", "beam"):
         sprite = orient_right(sprite)
+    elif kind == "slash":
+        sprite = orient_crescent(sprite)
     if kind == "beam":
         # A rendered beam fades out at both ends. Stretched across the cell
         # as-is, every segment starts and ends dim - a visible seam each time
@@ -357,7 +528,8 @@ def build(keyframe: Image.Image, *, kind: str, frames: int, size: int,
     # A burst starts small and grows to ~1.15x, so it is placed at a size
     # whose largest frame still fits; an aura rotates, so it needs the
     # diagonal's room.
-    fill = {"burst": 0.85, "aura": 0.80, "projectile": 0.90, "beam": 0.96}[kind]
+    fill = {"burst": 0.85, "aura": 0.80, "projectile": 0.90, "beam": 0.96,
+            "shell": 0.94, "slash": 0.90}[kind]
     if kind == "beam":
         # Stretch-to-fill along x: a beam is a SEGMENT the game tiles or
         # scales, so it must span the cell, not float in the middle of it.
@@ -367,6 +539,8 @@ def build(keyframe: Image.Image, *, kind: str, frames: int, size: int,
         base = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
         span = sprite.resize((cw, sprite.height), Image.LANCZOS)
         base.alpha_composite(span, (0, (ch - span.height) // 2))
+    elif kind == "shell":
+        base = _hollow(fit_shell(sprite, cw, ch, fill))
     else:
         base = fit(sprite, cw, ch, fill)
 
@@ -391,9 +565,9 @@ def build(keyframe: Image.Image, *, kind: str, frames: int, size: int,
                          f"over the {MAX_PNG_BYTES} cap - ask for fewer "
                          f"frames or a smaller size")
 
-    # Pivot: centre for burst and aura; the TAIL (left end, vertical centre)
-    # for projectile and beam, which the game anchors at the emitter.
-    if kind in ("projectile", "beam"):
+    # Pivot: centre for burst, aura and shell; the LEFT end (vertical centre)
+    # for projectile, beam and slash - the emitter, or the swinging body.
+    if kind in ORIENTED:
         cols = np.nonzero(np.asarray(base)[..., 3].max(axis=0) > 0)[0]
         px = (int(cols.min()) if len(cols) else 0) / cw
         pivot = {"x": round(px, 4), "y": 0.5}
@@ -409,9 +583,13 @@ def build(keyframe: Image.Image, *, kind: str, frames: int, size: int,
         "pivot": pivot,
         "cell": {"w": cw, "h": ch},
         "strip": {"columns": frames, "rows": 1},
-        "orientation": "right" if kind in ("projectile", "beam") else None,
+        "orientation": "right" if kind in ORIENTED else None,
         "colors": used,
         "palette": palette,
         "png_bytes": len(png),
     }
+    if centre_alpha is not None:
+        # The raw keyframe's middle before the hollow mask - what the model
+        # actually drew there, so a too-strict or too-loose guard shows up.
+        atlas["centre_alpha_raw"] = round(centre_alpha, 3)
     return q, atlas, png

@@ -1,4 +1,5 @@
-"""POST /api/vfx - queue an animated effect sprite (projectile, burst, aura, beam).
+"""POST /api/vfx - queue an animated effect sprite (projectile, burst, aura,
+beam, shell, slash).
 
 Same shape as tiles.py: a row in `jobs` with kind 'vfx', polled through the
 SAME GET /api/jobs/{id}, /sheet and /atlas a sheet uses. The work is
@@ -43,11 +44,17 @@ class VfxSpec(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=300,
                         description="the SUBJECT only: 'fire', 'ice shard', "
                                     "'shadow veil' - the box adds the framing")
-    kind: str = Field(..., description="projectile | burst | aura | beam")
+    kind: str = Field(..., description="projectile | burst | aura | beam | "
+                                       "shell | slash")
     frames: int = Field(8, ge=1, le=vfx.MAX_FRAMES)
     size: int = Field(64, ge=16, le=512,
-                      description="cell side in px; a beam cell is size*4 x size")
-    loop: bool | None = Field(None, description="default: true except burst")
+                      description="cell side in px; a beam cell is size*4 x "
+                                  "size, a shell cell is round(size*2/3) wide "
+                                  "x size high")
+    loop: bool | None = Field(None, description="default: true except burst "
+                                                "and slash (one-shot, loop=true "
+                                                "is 422); a shell always loops "
+                                                "(loop=false is 422)")
     blend: str = Field("additive", description="additive (light effects, "
                                                "keyed on black) | alpha (dark "
                                                "effects, keyed on white)")
@@ -84,6 +91,16 @@ def validate(spec: VfxSpec) -> tuple[int, int]:
             status_code=422,
             detail="a burst is one-shot (it expands and fades to nothing); "
                    "loop=true cannot be honoured. Use an aura for a loop.")
+    if spec.kind == "slash" and spec.loop:
+        raise HTTPException(
+            status_code=422,
+            detail="a slash is one-shot (one swing, ending empty); loop=true "
+                   "cannot be honoured.")
+    if spec.kind in vfx.ALWAYS_LOOPS and spec.loop is False:
+        raise HTTPException(
+            status_code=422,
+            detail="a shell is a held loop around a standing character; "
+                   "loop=false cannot be honoured.")
     return cw, ch
 
 
