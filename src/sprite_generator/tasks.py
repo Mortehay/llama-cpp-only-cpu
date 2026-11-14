@@ -2120,6 +2120,16 @@ def generate_core_task(self, prompt: str, llm_name: str = None):
     attempts = max(1, ENTITY_CUTOUT_ATTEMPTS)
     result = {}
     for attempt in range(1, attempts + 1):
+        # Cooperative cancellation (DELETE /api/tasks/{task_id}, SOMET-749).
+        # Checked HERE as well as inside the denoise callback because a
+        # `control.revoke` is a broadcast with no persistence: a cancel issued
+        # while the worker was down does not stop the task when it comes back,
+        # and the Redis flag is what does. It is also the only stop the GGUF
+        # path has - that lane's denoise runs in a child process and
+        # interrupting it mid-request would mean killing the warm Qwen server
+        # and charging the NEXT concept ~60-100s of cold reload.
+        if is_cancelled(task_id):
+            return _core_cancelled(task_id)
         result = _generate_core_once(self, task_id, prompt, llm_name)
         if result.get("error_kind") != "cutout_failed":
             return result
@@ -2134,6 +2144,20 @@ def generate_core_task(self, prompt: str, llm_name: str = None):
            f"background. Reword the subject, or retry.")
     update_task_record(task_id, error_msg=msg)
     return {**result, "error": msg}
+
+
+def _core_cancelled(task_id: str) -> dict:
+    """The result of a core that was cancelled, and the row to match.
+
+    `error_kind: "cancelled"` matters: generate_core_task retries only on
+    "cutout_failed", so a cancelled attempt returns straight away instead of
+    spending the remaining ENTITY_CUTOUT_ATTEMPTS seeds on a caller that has
+    already walked away.
+    """
+    msg = "Cancelled by request"
+    update_task_record(task_id, error_msg=msg, progress_msg="Cancelled")
+    logger.info("core %s: cancelled by request", task_id)
+    return {"error": msg, "error_kind": "cancelled"}
 
 
 def _generate_core_once(self, task_id: str, prompt: str, llm_name: str):
@@ -2177,6 +2201,12 @@ def _generate_core_once(self, task_id: str, prompt: str, llm_name: str):
         update_task_record(task_id, progress_pct=0, progress_msg="Generating core image...", seed=seed)
 
         def progress_callback(pipe, i, t, callback_kwargs):
+            # Raise rather than return: there is no other way out of a
+            # diffusers denoise loop. Caught below, where the flag is re-read
+            # so a genuine failure is still reported as one. Same shape as
+            # _raw_image_sd's callback, which this lane was missing.
+            if is_cancelled(task_id):
+                raise RuntimeError("Cancelled")
             pct = int((i / num_steps) * 100)
             logger.info(f"  > Core generation progress: {pct}%")
             if i % 1 == 0:
@@ -2196,6 +2226,11 @@ def _generate_core_once(self, task_id: str, prompt: str, llm_name: str):
         ).images[0]
 
     except Exception as e:
+        # The callback above raises to escape the loop, so a cancel arrives
+        # here looking like a failure. Re-read the flag instead of matching on
+        # the message: it is the fact, the string is a symptom.
+        if is_cancelled(task_id):
+            return _core_cancelled(task_id)
         logger.error(f"Task {task_id} failed: {str(e)}", exc_info=True)
         update_task_record(task_id, error_msg=f"Generation failed: {str(e)}")
         return {"error": str(e)}

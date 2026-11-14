@@ -862,6 +862,32 @@ export function deferredReason(msg: string | null | undefined): string | null {
   return msg && msg.startsWith(DEFERRED_PREFIX) ? msg.slice(DEFERRED_PREFIX.length) : null
 }
 
+/** `images`: concepts, edits, API images. `sprites`: sheets, tiles, maps,
+ *  effects and their `_job_` work folders. `audio`: music, ambience, sfx. */
+export type CleanupCategory = 'images' | 'sprites' | 'audio'
+
+export type CleanupQuery = {
+  older_than_days: number
+  categories: CleanupCategory[]
+  /** Spare named items something2 fetches by name (all audio is named). */
+  keep_named: boolean
+}
+
+export type CleanupResult = {
+  applied: boolean
+  cutoff: string
+  per_category: Record<string, { rows: number; files: number; dirs: number; bytes: number }>
+  protected: Record<string, number>
+  named_kept: Record<string, number>
+  rows: number
+  files: number
+  dirs: number
+  bytes: number
+  freed_bytes?: number
+  error_count?: number
+  errors?: string[]
+}
+
 // --- calls ----------------------------------------------------------------
 
 export const api = {
@@ -930,6 +956,23 @@ export const api = {
       `/api/assets/${source}/${id}${purge ? '?purge=true' : ''}`,
       { method: 'DELETE' },
     ),
+
+  /** What an age-based cleanup WOULD delete. Deletes nothing; takes seconds. */
+  cleanupPreview: (q: CleanupQuery) =>
+    request<CleanupResult>(
+      `/api/assets/cleanup?${new URLSearchParams({
+        older_than_days: String(q.older_than_days),
+        categories: q.categories.join(','),
+        keep_named: String(q.keep_named),
+      })}`,
+    ),
+
+  /** Delete generated output older than N days. Irreversible; needs `admin`. */
+  cleanupApply: (q: CleanupQuery) =>
+    request<CleanupResult>('/api/assets/cleanup', {
+      method: 'POST',
+      body: JSON.stringify({ ...q, confirm: true }),
+    }),
 
   /**
    * File an already-generated image as a reference. EXPLICIT and one at a time.

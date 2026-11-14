@@ -9,7 +9,8 @@ import random
 from urllib.parse import urlparse
 from PIL import Image
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Form, Header, HTTPException, Query, Request
+from fastapi import (FastAPI, File, Form, Header, HTTPException, Query,
+                     Request, UploadFile)
 from fastapi.responses import HTMLResponse, Response, JSONResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -489,6 +490,69 @@ def generate_core(request: Request,
         finally: conn.close()
     return JSONResponse({"status": "queued", "task_id": task.id})
 
+# Uploads are art, not archives - same ceiling references.py uses for the
+# same reason: generous for a spritesheet, small enough that a mis-drag of a
+# video file fails fast rather than slowly filling the disk.
+IMAGE_UPLOAD_MAX_BYTES = 24 * 1024 * 1024
+
+@app.post("/api/images", status_code=201)
+async def upload_image(file: UploadFile = File(...),
+                       authorization: str | None = Header(None)):
+    """Store an already-approved image for use as a job's `concept_image`.
+
+    SOMET-660: something2 wants a creature sheet to start from the entity's
+    approved art instead of `/api/generate_core` inventing one. This is the
+    intake for that art - nothing else. It does not measure, score or train
+    on the upload; that is what /api/references is for, and reusing it here
+    would feed someone's uploaded art into the LoRA training set, which is
+    not what an approved-art upload consents to.
+
+    `POST /api/jobs` resolves `concept_image` with
+    `os.path.join(IMAGES_DIR, os.path.basename(concept))` - the same
+    traversal guard `/api/edit`'s `source` uses on a filename it did not
+    create. Applied here to the CLIENT-SUPPLIED name as well, for the same
+    reason: a crafted `../../something` must not escape IMAGES_DIR. Unlike
+    `/api/edit`, this endpoint is the one WRITING the file, so the basename
+    alone is not enough - two uploads named "goblin.png" would silently
+    overwrite each other (or, worse, an unrelated file that happens to share
+    a name with something this service generates). A short random prefix
+    keeps the caller's own name readable in the path without that collision.
+    """
+    auth.require(authorization, "generate")
+
+    blob = await file.read()
+    if not blob:
+        raise HTTPException(status_code=400, detail="empty upload")
+    if len(blob) > IMAGE_UPLOAD_MAX_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"{len(blob) / 1e6:.1f} MB exceeds the "
+                   f"{IMAGE_UPLOAD_MAX_BYTES / 1e6:.0f} MB limit")
+
+    try:
+        img = Image.open(io.BytesIO(blob))
+        img.load()
+    except Exception as e:
+        raise HTTPException(status_code=400,
+                            detail=f"not a readable image: {e}")
+
+    # Keep the alpha channel if the upload actually has one; do not invent one
+    # for an opaque source. The project's cutout path treats "has alpha" as a
+    # fact about the image, and a flattened-to-RGBA opaque upload would read as
+    # a sprite with a fully-opaque mask instead of as a non-transparent image.
+    has_alpha = img.mode in ("RGBA", "LA") or (
+        img.mode == "P" and "transparency" in img.info)
+    img = img.convert("RGBA" if has_alpha else "RGB")
+
+    safe_name = os.path.basename(file.filename or "upload.png")
+    stem = os.path.splitext(safe_name)[0] or "upload"
+    name = f"upload_{uuid.uuid4().hex[:8]}_{stem}.png"
+    path = os.path.join(IMAGES_DIR, name)
+    img.save(path, "PNG")
+
+    return {"status": "success", "concept_image": name,
+           "url": f"/images/{name}", "transparent": has_alpha}
+
 @app.get("/api/edit-capabilities")
 def edit_capabilities(authorization: str | None = Header(None)):
     """What the editing model can be asked to do.
@@ -892,6 +956,180 @@ def get_task_status(task_id: str, authorization: str | None = Header(None)):
     res = AsyncResult(task_id, app=celery_app)
     result_data = res.result if res.ready() else None
     return {"task_id": task_id, "status": res.status, "result": result_data}
+
+def _job_for_task(task_id: str) -> str | None:
+    """The jobs row a celery id belongs to, if any. See cancel_celery_task."""
+    conn = get_db()
+    if not conn:
+        return None
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT id FROM jobs WHERE celery_task_id = %s",
+                            (task_id,))
+                row = cur.fetchone()
+                return str(row[0]) if row else None
+    except Exception as e:
+        logger.warning("cancel: could not look up a job for %s: %s", task_id, e)
+        return None
+    finally:
+        conn.close()
+
+
+def _history_row_for_task(task_id: str):
+    """The newest live sprite_images row for a celery id, or None."""
+    conn = get_db()
+    if not conn:
+        return None
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT id FROM sprite_images WHERE task_id = %s "
+                    "AND COALESCE(deleted, false) = false "
+                    "ORDER BY id DESC LIMIT 1", (task_id,))
+                row = cur.fetchone()
+                return row[0] if row else None
+    except Exception as e:
+        logger.warning("cancel: could not find a row for %s: %s", task_id, e)
+        return None
+    finally:
+        conn.close()
+
+
+def _mark_row_cancelled(row_id: int, started: bool) -> None:
+    """Say so where the queue panel looks.
+
+    `error` is written only for a task that never STARTED, because nothing else
+    ever will: a revoked-before-start task runs no body, so the row would sit
+    at "Waiting in queue..." forever. A running task writes its own error when
+    it notices the flag (tasks._core_cancelled), and writing one from here
+    would race it.
+    """
+    conn = get_db()
+    if not conn:
+        return
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                if started:
+                    cur.execute(
+                        "UPDATE sprite_images SET progress_msg = %s "
+                        "WHERE id = %s", ("Cancelling by request", row_id))
+                else:
+                    cur.execute(
+                        "UPDATE sprite_images SET progress_msg = %s, "
+                        "error = COALESCE(error, %s) WHERE id = %s",
+                        ("Cancelled", "Cancelled before it started", row_id))
+    except Exception as e:
+        logger.warning("cancel: could not update row %s: %s", row_id, e)
+    finally:
+        conn.close()
+
+
+@app.delete("/api/tasks/{task_id}")
+def cancel_celery_task(task_id: str, authorization: str | None = Header(None)):
+    """Cancel a task by its CELERY id - the id POST /api/generate_core returns.
+
+    Why this exists, and why DELETE /api/task/{id} is not it: that route takes
+    the integer HISTORY id, marks the row `deleted`, and revokes with
+    `terminate=True`. A caller that dispatched a concept and then gave up (a
+    halt, a queue cap, a run timeout) holds only the celery id, does not want
+    the history row erased, and must not signal a --pool=solo worker's only
+    process. Asked for by something2 (SOMET-749) after two abandoned concepts
+    ran for nothing on 2026-10-27.
+
+    BEST EFFORT, AND 200 EVEN FOR AN ID THAT DOES NOT EXIST. Celery reports an
+    unknown id as PENDING - indistinguishable from "queued, not yet started" -
+    so there is no honest 404 to give. A repeat cancel is also 200. Read
+    `state` and `was_running` rather than the status code.
+
+    WHAT IT DOES TO A TASK ALREADY RUNNING, per lane:
+      * An SDXL/diffusers core stops inside one denoise step, via the flag its
+        step callback now reads (tasks._generate_core_once).
+      * A GGUF (Qwen) core is NOT interrupted mid-denoise: that request is
+        served by the persistent warm child over stdin, and stopping it would
+        mean killing ~17 GiB of warm model and charging the next concept
+        ~60-100s of cold reload. It is flagged, so the retry loop stops at the
+        next attempt boundary and the result is discarded - but the attempt
+        already on the card runs to completion.
+      * A sheet job is NOT cancelled here. Its celery id is recognised and
+        delegated to DELETE /api/jobs/{job_id}, which owns the two-phase
+        cancelling/cancelled contract (SOMET-694); a bare revoke would stop
+        the task while the row said `running` forever.
+    """
+    auth.require(authorization, "generate")
+
+    job_id = _job_for_task(task_id)
+    if job_id:
+        from jobs import cancel_job
+        out = cancel_job(job_id, authorization)
+        return {**out, "kind": "job", "task_id": task_id,
+                "note": ("this celery id belongs to a sheet job; cancelled "
+                         "through the jobs contract. "
+                         + str(out.get("note", "")))}
+
+    state = "UNKNOWN"
+    try:
+        state = AsyncResult(task_id, app=celery_app).state
+    except Exception as e:
+        logger.warning("cancel %s: could not read celery state: %s", task_id, e)
+    was_running = state == "STARTED"
+
+    # The flag stops a task already on the card, cooperatively. The revoke
+    # stops one still in the queue. NOT terminate=True: this worker is
+    # --pool=solo, so terminating the running task signals the only worker
+    # process - the same reason jobs.cancel_job leaves it off.
+    flagged = revoked = False
+    try:
+        set_cancel_flag(task_id)
+        flagged = True
+    except Exception as e:
+        logger.warning("cancel %s: could not set the flag: %s", task_id, e)
+    try:
+        celery_app.control.revoke(task_id)
+        revoked = True
+    except Exception as e:
+        logger.warning("cancel %s: could not revoke: %s", task_id, e)
+
+    # Clear the gateway's pending entry for a task that has not started.
+    #
+    # `@task_revoked` already does this - but only when the worker reaches the
+    # message and discards it, which on a solo worker busy with a multi-hour
+    # sheet can be hours away. Until then the entry refuses every switch away
+    # from that model, which is the symptom something2 reported on REVOKED
+    # task 4afb945e.
+    #
+    # Only for a task that is NOT running: unregistering a live one would let
+    # the gateway switch models under it. Safe here precisely because this task
+    # has just been flagged and revoked - it will refuse to do any work.
+    cleared = False
+    if not was_running:
+        try:
+            import model_gateway
+            if task_id in (model_gateway.get_pending() or {}):
+                model_gateway.unregister(task_id)
+                cleared = True
+        except Exception as e:
+            logger.warning("cancel %s: could not clear gateway pending: %s",
+                           task_id, e)
+
+    row_id = _history_row_for_task(task_id)
+    if row_id:
+        _mark_row_cancelled(row_id, was_running)
+
+    logger.info("cancel %s: state=%s running=%s revoked=%s flagged=%s "
+                "pending_cleared=%s row=%s", task_id, state, was_running,
+                revoked, flagged, cleared, row_id)
+    return {"task_id": task_id, "kind": "task", "state": state,
+            "was_running": was_running, "revoked": revoked,
+            "cancel_flag": flagged, "cleared_from_gateway_pending": cleared,
+            "history_id": row_id,
+            "note": ("best effort: a queued task will not run; a running SDXL "
+                     "core stops within a denoise step; a running GGUF core "
+                     "finishes its current attempt and the result is "
+                     "discarded. Poll GET /api/task-status/{task_id}.")}
+
 
 @app.get("/api/tasks/recent")
 def recent_tasks(authorization: str | None = Header(None)):

@@ -27,6 +27,9 @@ import psycopg2
 import psycopg2.extras
 from fastapi import APIRouter, Header, HTTPException, Query
 
+from pydantic import BaseModel, Field
+
+import asset_cleanup
 import auth
 
 logger = logging.getLogger(__name__)
@@ -144,10 +147,12 @@ def _purge_file(path: str | None) -> str | None:
     if not path:
         return None
 
-    root = os.path.realpath(IMAGES_DIR)
+    # Audio lives under AUDIO_DIR, not IMAGES_DIR. Checking IMAGES_DIR alone
+    # made "Delete" on an audio card hide the row and silently keep the file.
+    roots = (IMAGES_DIR, asset_cleanup.AUDIO_DIR)
     resolved = os.path.realpath(path)
-    if os.path.commonpath([resolved, root]) != root:
-        logger.warning("refusing to purge outside %s: %s", root, path)
+    if not asset_cleanup.inside(resolved, roots):
+        logger.warning("refusing to purge outside %s: %s", roots, path)
         return None
 
     try:
@@ -207,6 +212,10 @@ def delete_asset(source: str, asset_id: str,
                         "  AND job_id IS NULL", (asset_id,))
             row = cur.fetchone()
             paths = list(row) if row else []
+            # An audio take is <stem>.wav + <stem>.ogg; the row names one.
+            for p in [x for x in paths if x]:
+                paths += [s for s in asset_cleanup._audio_siblings(
+                    p, asset_cleanup.AUDIO_DIR) if s != p]
             cur.execute("UPDATE generations SET deleted = true "
                         "WHERE id = %s::uuid AND deleted = false "
                         "  AND job_id IS NULL", (asset_id,))
@@ -224,3 +233,84 @@ def delete_asset(source: str, asset_id: str,
 
     purged = [n for n in (_purge_file(p) for p in paths) if n] if purge else []
     return {"deleted": {"source": source, "id": asset_id}, "purged": purged}
+
+
+# ---------------------------------------------------------------------------
+# Bulk cleanup by age. The rules are in asset_cleanup.py's docstring - read it
+# before changing what a candidate is.
+# ---------------------------------------------------------------------------
+
+def _cleanup_plan(older_than_days: float, categories: list[str],
+                  keep_named: bool, conn) -> "asset_cleanup.Plan":
+    try:
+        rows, refs = asset_cleanup.load_rows(conn)
+        return asset_cleanup.plan(
+            rows, older_than_days=older_than_days, categories=categories,
+            keep_named=keep_named, keep=asset_cleanup.load_keep(),
+            reference_paths=refs)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+def _parse_categories(raw: list[str] | str) -> list[str]:
+    items = raw.split(",") if isinstance(raw, str) else raw
+    cats = [c.strip() for c in items if c and c.strip()]
+    if not cats:
+        raise HTTPException(status_code=400,
+                            detail="pick at least one of "
+                                   f"{', '.join(asset_cleanup.CATEGORIES)}")
+    return cats
+
+
+@router.get("/api/assets/cleanup")
+def cleanup_preview(
+        older_than_days: float = Query(..., gt=0, le=3650),
+        categories: str = Query(",".join(asset_cleanup.CATEGORIES),
+                                description="comma list: images,sprites,audio"),
+        keep_named: bool = Query(True, description="spare something2's "
+                                 "name-cached entities, tiles, maps and sfx"),
+        authorization: str | None = Header(None)):
+    """What a cleanup WOULD delete, with sizes. Deletes nothing.
+
+    Walks every candidate `_job_` directory to size it, so it takes seconds,
+    not milliseconds, on a box with hundreds of sheets.
+    """
+    auth.require(authorization, "read")
+    with _db() as conn:
+        p = _cleanup_plan(older_than_days, _parse_categories(categories),
+                          keep_named, conn)
+    return {"applied": False, "older_than_days": older_than_days,
+            "keep_named": keep_named, **p.summary()}
+
+
+class CleanupRequest(BaseModel):
+    older_than_days: float = Field(..., gt=0, le=3650)
+    categories: list[str] = Field(default_factory=lambda:
+                                  list(asset_cleanup.CATEGORIES))
+    keep_named: bool = True
+    # Required. The plan is recomputed here, not trusted from the preview, so
+    # this is consent to the RULE, and the response reports what it really did.
+    confirm: bool = False
+
+
+@router.post("/api/assets/cleanup")
+def cleanup_apply(req: CleanupRequest,
+                  authorization: str | None = Header(None)):
+    """Delete generated output older than `older_than_days`. Irreversible.
+
+    `admin`, not `generate`: one call can remove tens of GB, including sheets
+    something2 may still poll by id (their rows survive, hidden; the files do
+    not) and every work directory a redraw would need.
+    """
+    auth.require(authorization, "admin")
+    if not req.confirm:
+        raise HTTPException(status_code=400,
+                            detail="cleanup deletes files permanently; resend "
+                                   "with confirm=true")
+    with _db() as conn:
+        p = _cleanup_plan(req.older_than_days,
+                          _parse_categories(req.categories),
+                          req.keep_named, conn)
+        result = asset_cleanup.execute(p, conn)
+    return {"applied": True, "older_than_days": req.older_than_days,
+            "keep_named": req.keep_named, **p.summary(), **result}

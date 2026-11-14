@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { api, isAudioKind } from '../api'
 import type { ReferenceKind } from '../api'
 import { useAsync } from '../hooks'
+import CleanupPanel from '../components/CleanupPanel'
 
 const PAGE = 48
 
@@ -65,6 +66,13 @@ export default function Gallery() {
   const shown = page.data?.items.length ?? 0
 
   return (
+    <>
+    <CleanupPanel
+      onDone={() => {
+        page.reload()
+        kinds.reload()
+      }}
+    />
     <div className="card">
       <h2>Gallery</h2>
       <p className="hint">
@@ -205,6 +213,7 @@ export default function Gallery() {
         </div>
       )}
     </div>
+    </>
   )
 }
 

@@ -1,0 +1,27 @@
+# Jobs the age-based cleanup (asset_cleanup.py, Gallery -> "Free up space")
+# must never delete, one id or id prefix (>= 8 characters) per line.
+#
+# Seeded 2026-11-14 with every `_job_<id>/` directory that CLAUDE.md, .ai/ or
+# scripts/ cites by id: they are the measurement baselines and evidence the
+# probe scripts re-read (2ff8af36 alone is cited in 10 files). Deleting one
+# makes those numbers unreproducible. Add a line before relying on a job as
+# evidence; remove one when nothing cites it any more.
+02cb757f-23fb-431b-a152-efe2a3f740d5
+06122e74-fb0c-4423-9272-63fb884b2720
+12b6be3a-ff7b-4ec5-aa47-4b5e06526dc8
+212d56d7-c934-4a76-ae19-3fc87d438205
+2eb89259-48f7-469e-9fd7-7e85617d8189
+2ff8af36-eb43-4c30-9eb3-c5db70423927
+3061288d-2cbb-4f9a-b790-9da0f88512c6
+30d6823c-061a-440d-be7e-e4bcea83d76c
+4307f240-0ece-466a-a461-095848336dd3
+6262e6b5-6afe-49bd-a83c-61c3d32d381e
+67e00bd5-9516-4b2a-904a-dee207fb1302
+7f9fc8f1-cfa7-4f2d-9220-7809e7a629b1
+8707839c-9a4e-4902-b543-519068f37d96
+8d9d164d-32ed-432a-aca1-c228f246d650
+a22ed1ed-9039-4283-ad69-7ddba464d68f
+b0e77e2a-0e58-4c97-a8e9-72595a5b83c8
+d3083b62-a5df-4839-be3f-f6cc1f0201c2
+f11a661e-c8cc-46e0-a3b8-9bb799ed156b
+f841ec70-3d4e-4ede-9928-6b840a283d76

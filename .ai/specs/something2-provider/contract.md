@@ -67,6 +67,74 @@ against a humanoid's 89%; `"cell": "64x48"` takes it to 73%. The response does
 not transpose it for you - cell size is part of what the consumer expects. See
 also `decisions/0019` on cell size and recognisability.
 
+## Concept generation and cancel - undocumented until now (SOMET-749, SOMET-698)
+
+A step-1 "core" - the source image a sheet's `concept_image` later points at
+- is generated separately, before any job exists. `POST /api/jobs` requires
+`concept_image`; there is no "give me a prompt and a sheet" one-shot route.
+
+    POST /api/generate_core     -> {prompt, llm_name}, returns a CELERY task id
+    GET  /api/task-status/{id}  -> {task_id, status, result}
+    DELETE /api/tasks/{id}      -> cancel by that same celery id (added 2026-11-06)
+
+### `status` is SUCCESS even when generation failed - read `result`, not `status`
+
+This was reported as a bug (SOMET-749, issue 3) and it is intentional
+behaviour, now documented rather than changed: `generate_core_task` never lets
+an exception escape to Celery. Every outcome - a model that would not load, a
+GPU fault, an exhausted cutout retry, a cancel - is caught and returned as a
+plain dict, so `/api/task-status` reports `SUCCESS` with that dict as
+`result` in all of them. Only a result missing `url` means the attempt
+failed; `status` alone cannot tell you.
+
+Changing this to a Celery `FAILURE` was considered and rejected for now: the
+UI queue panel, the a1111 façade, and the retry path all read these same
+result dicts today, and switching the signal would need all three checked
+first. Revisit if that audit happens.
+
+`result` shapes, exhaustively - every one of them has `error`; only the first
+has `url`:
+
+| when | shape |
+|---|---|
+| success | `{"status": "success", "url": "/images/<file>.png", "duration_ms": N}` |
+| generic failure (model would not load, generation raised, encoding subprocess failed) | `{"error": "<message>"}` - no `error_kind` |
+| every cutout attempt kept its background (`ENTITY_CUTOUT_ATTEMPTS`, default 3, exhausted) | `{"error": "<message>", "error_kind": "cutout_failed"}` |
+| the card had no free VRAM after waiting `QWEN_VRAM_WAIT_S` | `{"error": "<message>", "error_kind": "vram_busy", "retry_after_s": N}` - **worth a retry** after that many seconds |
+| a CUDA context fault tripped the breaker | `{"error": "<message>", "error_kind": "gpu_faulted", "retry_after_s": N}` - **worth a retry** after that many seconds |
+| cancelled (see below) | `{"error": "Cancelled by request", "error_kind": "cancelled"}` - **not** worth a retry on the same request; the caller asked for this |
+
+`cutout_failed` is retried INTERNALLY on a fresh seed before this task ever
+returns - it only reaches you after every attempt failed. A single bad draw
+never surfaces as `cutout_failed`; if it does, rewording the prompt is more
+likely to help than an identical retry.
+
+### `DELETE /api/tasks/{task_id}` - best effort, added for SOMET-749
+
+Cancel a concept by the celery id `POST /api/generate_core` returned. Scope
+`generate`, same bearer as submit.
+
+- **Always 200 once authenticated, never 404.** Celery cannot distinguish an
+  unknown id from one that is queued and simply hasn't started, so there is
+  no honest 404 to give. Read the body's `state`, not the status code.
+- A **queued** task is revoked and never runs.
+- A **running SDXL/diffusers** core stops within one denoise step.
+- A **running GGUF (Qwen) core is NOT interrupted mid-denoise.** That request
+  runs through a persistent warm child over stdin; stopping it mid-reply would
+  mean killing ~17 GiB of warm model and charging the NEXT concept ~60-100 s
+  of cold reload. It is flagged instead, so the retry loop (the
+  `cutout_failed` table row above) stops at the next attempt boundary and the
+  result is discarded - but whatever attempt is already on the card runs to
+  completion first. If the cost of letting it finish turns out to exceed the
+  reload cost in practice, bring measured numbers back rather than asking for
+  the aggressive version by default.
+- A celery id that belongs to a **sheet job** is recognised and delegated to
+  `DELETE /api/jobs/{job_id}` (the two-phase `cancelling`/`cancelled` contract
+  above) instead of being half-cancelled here.
+- A **repeat** cancel is quiet and distinguishable: `state` reads `PENDING`
+  the first time an unknown/queued id is cancelled, `REVOKED` on every call
+  after.
+
 ## Job API
 
     POST   /api/jobs                 -> 202 {"job_id", "status":"queued",

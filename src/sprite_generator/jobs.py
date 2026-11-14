@@ -1295,6 +1295,7 @@ def cancel_job(job_id: str, authorization: str | None = Header(None)):
                     "progress_msg = 'cancelling by request', "
                     "finished_at = NULL WHERE id = %s", (CANCELLING, job_id))
 
+    settled_queued = False
     if row["celery_task_id"]:
         from tasks import celery_app, set_cancel_flag
         # The flag stops a RUNNING task cooperatively, between cells.
@@ -1304,11 +1305,53 @@ def cancel_job(job_id: str, authorization: str | None = Header(None)):
         # came. NOT `terminate=True`: this worker is --pool=solo, so
         # terminating the running task signals the only worker process. The
         # flag is how a running task is stopped; this is for the queue.
+        revoke_ok = True
         try:
             celery_app.control.revoke(row["celery_task_id"])
         except Exception as e:
+            revoke_ok = False
             logger.warning("job %s: could not revoke %s: %s", job_id,
                            row["celery_task_id"], e)
+
+        # A task that was only QUEUED runs no body once revoked, so nothing
+        # would ever write the terminal 'cancelled' status - the row sat in
+        # CANCELLING until the next worker restart's stranded-job reaper
+        # caught it, hours or days later, as 'failed: stranded' rather than
+        # 'cancelled'. Found 2026-11-06: two rows (885b7c98, 9530ff16) both
+        # with started_at NULL, stuck since the previous day.
+        #
+        # Checked AFTER the revoke, not before: `live` above answers "is this
+        # task still able to run" at the moment of the request, which is what
+        # decides whether to act at all; this answers "did it, in fact, ever
+        # start" once the revoke has had its effect, which is what decides
+        # whether anything is ever coming to finish the row. PENDING or
+        # REVOKED here means the task body never ran and now never will -
+        # but only when the revoke call itself is known to have reached the
+        # broker. A revoke that raised (broker unreachable) leaves the task
+        # genuinely still queued despite reading PENDING here, and it WILL
+        # run later; writing 'cancelled' in that case would be a lie the task
+        # then falsifies by actually executing.
+        post_state = None
+        if revoke_ok:
+            try:
+                post_state = celery_app.AsyncResult(row["celery_task_id"]).state
+            except Exception as e:
+                logger.warning("job %s: could not read post-revoke state: %s",
+                               job_id, e)
+        if post_state in ("PENDING", "REVOKED"):
+            with _db() as conn, conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE jobs SET status = 'cancelled', "
+                    "progress_msg = 'cancelled (was queued)', "
+                    "finished_at = now() "
+                    "WHERE id = %s AND status = %s",
+                    (job_id, CANCELLING))
+                settled_queued = bool(cur.rowcount)
+
+    if settled_queued:
+        return {"job_id": job_id, "status": "cancelled",
+                "note": "was only queued; revoked before it ever started",
+                "was_running": False}
 
     return {"job_id": job_id, "status": CANCELLING,
             "note": ("asked the task to stop; poll GET /api/jobs/{id} until "
