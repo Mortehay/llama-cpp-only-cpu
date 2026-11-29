@@ -55,6 +55,18 @@ fragment of it.
 **Environment**
 - Docker Engine runs **inside WSL2 Ubuntu**; Docker Desktop is not used. Run
   `make` from inside WSL.
+  - **Native Ubuntu works too** (2026-11-30, RTX 3060 / Ubuntu 26.04). A
+    working host `nvidia-smi` is NOT enough: dockerd also needs the NVIDIA
+    Container Toolkit, or `make up` dies with `could not select device driver
+    "nvidia" with capabilities: [[gpu]]`. `make setup-gpu` installs it (sudo,
+    restarts dockerd); `require-gpu` now refuses early when it is missing.
+    Set `COMFY_MODELS_DIR` in `.env` (default is the WSL `/mnt/d` path): the
+    nested `:ro` mount at `/models-hq/unet/gguf` fails at create unless
+    `unet/gguf` already exists there. `make host-dirs` (run by `up`) creates
+    the bind sources as you, since dockerd otherwise creates them as root.
+    Runbook: `setup-ubuntu.md`.
+    The WSL-only targets (`lan-expose`, `compact-wsl`, keepalive) do not
+    apply there - on a native host the LAN reaches the ports directly.
 - `.py` edits do **not** hot-reload — neither the API nor the worker, despite
   `uvicorn --reload`. inotify does not cross the 9p mount. Restart the
   container. Jinja templates *are* the exception and reload per request.

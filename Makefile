@@ -9,6 +9,14 @@
 # fine and was ~50x slower, with nothing in any log saying why.
 COMPOSE_FILE := compose/develop/docker-compose.yml -f compose/develop/docker-compose.cuda.yml
 HAS_GPU := $(shell which nvidia-smi > /dev/null 2>&1 && echo yes || echo no)
+# The stack runs on either WSL2 Ubuntu (the original box) or native Ubuntu.
+# Only the hints differ; the compose files are the same on both.
+IS_WSL := $(shell grep -qi microsoft /proc/version 2>/dev/null && echo yes || echo no)
+# dockerd needs the NVIDIA Container Toolkit's runtime (or a CDI spec) for
+# `driver: nvidia` in compose to resolve. A working host driver does not imply
+# it: without it every GPU service fails with `could not select device driver
+# "nvidia" with capabilities: [[gpu]]`.
+DOCKER_NVIDIA = $(shell (docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q nvidia || ls /etc/cdi/nvidia*.yaml /var/run/cdi/nvidia*.yaml >/dev/null 2>&1) && echo yes || echo no)
 
 ENV_FILE := compose/develop/.env
 SERVICE_NAME := collector
@@ -18,7 +26,7 @@ CORE_SERVICES := db redis sprite-generator sprite-worker
 DB_PASSWORD ?= password
 DB_URL=postgresql://postgres:$(DB_PASSWORD)@127.0.0.1:5432/postgres
 
-.PHONY: turnaround3d gpu-health lan-check lan-expose test-model-gateway test-text-contract test-transparency-rewrite test-all dev build stop clean logs shell up down recreate rebuild rebuild-clean rebuild-app download sync-models models gpu-check env warm smoke test-flow require-gpu fetch-qwen turnaround pixelate check-sprite smoke-sheet sheet8 audit-refs audit-sheets audit-refs-apply key-checkerboard test-train-prep recover-cells test-split-sheets test-apply-verdicts audit-cells test-audit-mirrors-cutout test-pedestal-guard test-auth-scopes api-key test-audio-paths test-audio test-spec-fields recover-entity-refs test-maps check-artifacts test-isolate-mirrors-tasks register-entity-cutouts test-register-cutouts provision test-models-manifest models-warn compact-wsl compact-wsl-dry test-gpu-claim gpu-run test-ref-size test-one-shot test-vfx test-asset-cleanup
+.PHONY: setup-gpu host-dirs turnaround3d gpu-health lan-check lan-expose test-model-gateway test-text-contract test-transparency-rewrite test-all dev build stop clean logs shell up down recreate rebuild rebuild-clean rebuild-app download sync-models models gpu-check env warm smoke test-flow require-gpu fetch-qwen turnaround pixelate check-sprite smoke-sheet sheet8 audit-refs audit-sheets audit-refs-apply key-checkerboard test-train-prep recover-cells test-split-sheets test-apply-verdicts audit-cells test-audit-mirrors-cutout test-pedestal-guard test-auth-scopes api-key test-audio-paths test-audio test-spec-fields recover-entity-refs test-maps check-artifacts test-isolate-mirrors-tasks register-entity-cutouts test-register-cutouts provision test-models-manifest models-warn compact-wsl compact-wsl-dry test-gpu-claim gpu-run test-ref-size test-one-shot test-vfx test-asset-cleanup
 
 # Create compose/develop/.env from the example if it is missing. Every target
 # below passes --env-file, and compose aborts outright when the file is absent.
@@ -39,8 +47,16 @@ gpu-check:
 	@docker run --rm --gpus all nvidia/cuda:12.4.1-base-ubuntu22.04 nvidia-smi \
 		|| (echo ""; \
 		    echo "GPU is NOT visible to Docker. Install nvidia-container-toolkit on the"; \
-		    echo "Docker host (inside WSL2 Ubuntu), then: sudo nvidia-ctk runtime configure"; \
-		    echo "--runtime=docker && sudo service docker restart"; exit 1)
+		    echo "Docker host and register its runtime: make setup-gpu"; exit 1)
+
+# Pre-create bind-mount sources as you, not as dockerd's root. Why: the script.
+host-dirs: env
+	@./scripts/host-dirs.sh
+
+# One-time host setup: NVIDIA Container Toolkit + docker runtime registration.
+# Restarts dockerd, which stops every container on the host.
+setup-gpu:
+	sudo ./scripts/setup-nvidia-docker.sh
 
 # Ask the WORKER whether its CUDA context still works. Different question from
 # gpu-check above, and the difference is the whole point.
@@ -141,10 +157,22 @@ require-gpu:
 	@if [ "$(HAS_GPU)" != "yes" ]; then \
 	  echo "nvidia-smi not found on PATH. This stack is GPU-only."; \
 	  echo ""; \
-	  echo "Run make from INSIDE the WSL distro, where the NVIDIA driver shim is"; \
-	  echo "mounted - not from Windows PowerShell or Git Bash."; \
-	  echo "If you are already inside WSL, the distro may have restarted without"; \
-	  echo "the shim; confirm container access with: make gpu-check"; \
+	  if [ "$(IS_WSL)" = "yes" ]; then \
+	    echo "Run make from INSIDE the WSL distro, where the NVIDIA driver shim is"; \
+	    echo "mounted - not from Windows PowerShell or Git Bash."; \
+	    echo "If you are already inside WSL, the distro may have restarted without"; \
+	    echo "the shim; confirm container access with: make gpu-check"; \
+	  else \
+	    echo "Install the NVIDIA driver: sudo ubuntu-drivers install && sudo reboot"; \
+	  fi; \
+	  exit 1; \
+	fi
+	@if [ "$(DOCKER_NVIDIA)" != "yes" ]; then \
+	  echo "The host driver works, but Docker has no 'nvidia' runtime or CDI spec,"; \
+	  echo "so every GPU container would fail with:"; \
+	  echo "  could not select device driver \"nvidia\" with capabilities: [[gpu]]"; \
+	  echo ""; \
+	  echo "Fix (once per host; restarts dockerd): make setup-gpu"; \
 	  exit 1; \
 	fi
 
@@ -172,7 +200,7 @@ models-warn:
 	fi
 
 # Start containers in the background
-up: env require-gpu
+up: env host-dirs require-gpu
 	docker compose -f $(COMPOSE_FILE) --env-file $(ENV_FILE) up -d --remove-orphans
 	@echo "Waiting for db, redis and the sprite services to report healthy..."
 	docker compose -f $(COMPOSE_FILE) --env-file $(ENV_FILE) up -d --wait $(CORE_SERVICES)
@@ -181,7 +209,7 @@ up: env require-gpu
 	@$(MAKE) --no-print-directory models-warn
 
 # Force a rebuild of the images and start
-build: env require-gpu
+build: env host-dirs require-gpu
 	docker compose -f $(COMPOSE_FILE) --env-file $(ENV_FILE) build
 	docker compose -f $(COMPOSE_FILE) --env-file $(ENV_FILE) up -d --remove-orphans
 	@echo "Waiting for db, redis and the sprite services to report healthy..."

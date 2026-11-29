@@ -206,7 +206,7 @@ services:
       # Read-only view of the HQ weights so engines.unavailable_reason()
       # can answer truthfully without the ComfyUI container running. The
       # same host tree comfyui mounts read-write.
-      - /mnt/d/comfy-hq/models:/models-hq:ro
+      - ${COMFY_MODELS_DIR:-/mnt/d/comfy-hq/models}:/models-hq:ro
       # The GGUF transformers at the SAME path ComfyUI sees them, so
       # engines.missing_weights() and the renderer cannot disagree about
       # whether a .gguf model exists.
@@ -327,7 +327,7 @@ services:
       # Read-only view of the HQ weights so engines.unavailable_reason()
       # can answer truthfully without the ComfyUI container running. The
       # same host tree comfyui mounts read-write.
-      - /mnt/d/comfy-hq/models:/models-hq:ro
+      - ${COMFY_MODELS_DIR:-/mnt/d/comfy-hq/models}:/models-hq:ro
       # The GGUF transformers at the SAME path ComfyUI sees them, so
       # engines.missing_weights() and the renderer cannot disagree about
       # whether a .gguf model exists.
