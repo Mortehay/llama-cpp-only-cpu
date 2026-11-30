@@ -437,6 +437,12 @@ than failing silently.
 | Scratch frames | tmpfs — **RAM**, 2 GB cap | `/app/images/temp` | compose `tmpfs:` |
 | Postgres data | `/home/<you>/sprite-data/db` — **WSL ext4** | `/var/lib/postgresql/data` | `DB_DATA_DIR` |
 
+**On native Ubuntu**, weights can live on any mounted ext4 disk. Set
+`MODELS_DIR=/mnt/data/models` and `COMFY_MODELS_DIR=/mnt/data/models/comfy-hq`
+after mounting it. Check with `df -h <path>` that the path is really on that
+disk, because a folder named after a disk may not be. For the mount and fstab
+steps, see [setup-ubuntu.md](setup-ubuntu.md#putting-weights-on-a-second-disk).
+
 The split is deliberate and measured on this host:
 
 | | `/mnt/c` (9p) | WSL ext4 |

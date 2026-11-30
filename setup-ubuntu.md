@@ -72,6 +72,46 @@ Set at least the following on Ubuntu:
 Relative paths resolve against `compose/develop/`, the same way compose
 resolves them.
 
+### Putting weights on a second disk
+
+The required tier is about 59 GB, and `tier=all` about 103 GB. If the system
+disk is small, mount a data disk and point `MODELS_DIR` at it.
+
+**Check that the disk is actually mounted first.** A folder named after a
+disk is not the disk. `df -h <path>` shows which device a path really lives
+on. If it shows `/`, downloads land on the system drive.
+
+```bash
+lsblk -f                                   # find the partition and its UUID
+sudo mkdir -p /mnt/data
+sudo mount /dev/sdX1 /mnt/data             # sdX1 = your partition from lsblk
+ls /mnt/data                               # see what is already on it
+sudo mkdir -p /mnt/data/models && sudo chown -R "$USER": /mnt/data/models
+
+# Mount it on every boot. nofail keeps boot working if the disk is missing.
+echo 'UUID=<uuid-from-lsblk> /mnt/data ext4 defaults,nofail 0 2' | sudo tee -a /etc/fstab
+sudo mount -a && df -h /mnt/data           # check the fstab line before rebooting
+```
+
+Mounting does not erase anything. Do not format the partition until `ls`
+shows nothing on it that you need. Do not mount over a directory that holds
+files, such as the project checkout, because the mount hides them.
+
+Then, in `compose/develop/.env`:
+
+```
+MODELS_DIR=/mnt/data/models
+COMFY_MODELS_DIR=/mnt/data/models/comfy-hq
+```
+
+`make up` creates the subdirectories (`make host-dirs`), and `make provision`
+downloads into them.
+
+Docker's own data (images and build cache under `/var/lib/containerd`) stays
+on the system disk. It grew to about 173 GB on the WSL box. If the system
+disk is small, move it as well, via `data-root` in `/etc/docker/daemon.json`
+and the containerd `root`. This is not covered here.
+
 ### Why `COMFY_MODELS_DIR` matters
 
 The sprite services mount this tree read-only at `/models-hq`, with
