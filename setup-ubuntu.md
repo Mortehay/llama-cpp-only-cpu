@@ -165,9 +165,51 @@ make api-key             # auth is enforced; every route is 401 until this runs
 ```
 
 `make up` prints a warning listing any required weights that are missing. It
-never downloads them. Then open http://localhost:8001.
+never downloads them.
 
-## 6. What does not apply on native Ubuntu
+`make provision` is safe to re-run, because finished models are skipped. On
+an unstable link, run it in a loop so a dropped connection does not end the
+run:
+
+```bash
+until make provision; do echo "retrying in 60s"; sleep 60; done
+```
+
+## 6. Build the UI and give it a key
+
+**Build the React UI once per checkout.** It is a build artifact
+(`src/sprite_generator/static/app/`, gitignored), so a fresh clone does not
+have it. Without it, `/` falls back to the legacy page, which has no field
+for a token. That page shows tabs named "Core Generator / Spritesheet
+Generator / Settings & Diagnostics" and reads **"Worker unreachable - HTTP
+401"**. The build runs in a `node:20-alpine` container, so the host needs no
+Node:
+
+```bash
+bash scripts/build-frontend.sh
+```
+
+No restart is needed, because `/` checks for the build on every request.
+Reload the page.
+
+**Give the browser a key.** Auth is enforced. `make api-key` makes a key for
+scripts, stored as `SPRITE_API_KEY` in `.env`, but the browser does not read
+`.env`. Every route answers `Missing bearer token` until you paste a token
+into the UI. Make a separate key for the browser, so either one can be
+revoked without breaking the other:
+
+```bash
+docker exec sprite_generator python /app/scripts/mint-key.py \
+    --name browser --scopes read,generate,admin
+```
+
+Copy the `sk_...` token. It is shown only once. Paste it into the
+**Settings** tab of the React UI and save. The browser remembers it. The
+`admin` scope lets that tab create and revoke keys later.
+
+Then open http://localhost:8001.
+
+## 7. What does not apply on native Ubuntu
 
 These targets and steps exist only for WSL2 on Windows. They call
 `powershell.exe` or `wsl.exe`, so skip them here:
@@ -175,16 +217,59 @@ These targets and steps exist only for WSL2 on Windows. They call
 | WSL step | On native Ubuntu |
 |---|---|
 | `scripts/wsl-keepalive.ps1` after every reboot | not needed; nothing sweeps the host |
-| `make lan-expose` / `make lan-check` (Windows portproxy) | not needed; ports bind on the host directly |
+| `make lan-expose` / `make lan-check` via the Windows portproxy | same targets, native script; see "LAN access" below |
 | `make compact-wsl` (VHDX compaction) | not needed; check disk with plain `df` |
 | "`df` lies, check `Get-PSDrive C`" | `df` is accurate here |
 | "use `wsl -d Ubuntu -u root`, not `sudo`" | use `sudo` normally |
 | `nvidia-smi` cannot see host VRAM | it can; guest and host are the same |
 
-To reach the stack from other machines on the LAN, open the ports
-(`8001`, `7860`, `8002`, plus `3000`/`3001` for the dashboards) in the host
-firewall if one is on, e.g. `sudo ufw allow 8001/tcp`. This firewall step has
-not been verified on a native host.
+## 8. LAN access: `make lan-check`, `make lan-expose`
+
+These are the same targets as on WSL. On a native host they run
+`scripts/lan-native.sh` instead of the Windows portproxy scripts. There is no
+portproxy here: a port that compose publishes on `0.0.0.0` is reachable on
+the LAN as soon as its container starts, and stays reachable after a reboot.
+
+```bash
+make lan-check    # read-only, no sudo
+make lan-expose   # adds ufw rules for the LAN subnet (sudo), then runs lan-check
+```
+
+`lan-check` reports on each port in `LAN_PORTS` (8001, 7860, 8002, 3000,
+3001):
+
+- `ok`: the port answers HTTP at the host's LAN address.
+- `LOCAL`: it listens on 127.0.0.1 only.
+- `-`: nothing is listening (an optional service that is not running).
+
+The check fails only when the sprite API (8001) cannot be reached. It also
+warns if Postgres (5432) or Redis (6379) are published to the LAN.
+
+It works out the LAN address from the default route, not from `hostname -I`.
+On a Docker host, `hostname -I` usually lists a bridge address such as
+172.17.0.1 first.
+
+**Docker-published ports normally bypass ufw**, because dockerd's iptables
+rules run before ufw's. So an active ufw rarely blocks them, and a missing
+`ufw allow` is rarely why something2 cannot connect. `lan-expose` adds
+`ufw allow from <subnet>` rules anyway, for hosts where the firewall does
+filter forwarded traffic. A check run from this host cannot prove that
+another machine gets through. Confirm from a second machine with
+`curl http://<lan-ip>:8001/docs`. Expect a 401 or a page; a timeout means
+blocked.
+
+**Postgres and Redis are bound to 127.0.0.1** (`DB_PUBLISH_HOST`,
+`REDIS_PUBLISH_HOST`). On WSL only the forwarded ports reached the LAN. On a
+native host every `0.0.0.0` publish does, which would put a database with
+the default password and an unauthenticated Celery broker on the network.
+Containers reach both over the compose network, so the binding changes
+nothing for the stack. A stack started before this change still has them on
+`0.0.0.0` until they are recreated:
+
+```bash
+docker compose -f compose/develop/docker-compose.yml -f compose/develop/docker-compose.cuda.yml \
+  --env-file compose/develop/.env up -d --force-recreate db redis
+```
 
 ## Troubleshooting
 
@@ -196,3 +281,7 @@ not been verified on a native host.
 | `host-dirs`: "Not writable by ..." | dockerd created the dir as root | `sudo chown -R "$USER": <dir>` |
 | `permission denied` on `/var/run/docker.sock` | user not in the `docker` group | `usermod -aG docker`, then re-login |
 | stack up, generation does nothing | `models/` empty | `make provision` |
+| UI shows "Worker unreachable - HTTP 401", with no field for a token | React UI not built, so `/` serves the legacy page | `bash scripts/build-frontend.sh`, then reload |
+| `Missing bearer token. Send 'Authorization: Bearer <token>'` | browser has no key | mint a `browser` key and paste it into Settings (section 6) |
+| `provision`: `[Errno -3] Try again`, or `CAS Client Error ... error sending request` | the network dropped mid-download; DNS fails first | check `journalctl -k \| grep wl`, then re-run (finished models are skipped) |
+| Wi-Fi drops during long downloads (USB Realtek adapters especially) | Wi-Fi power saving | use Ethernet, or set `wifi.powersave = 2` in `/etc/NetworkManager/conf.d/` |

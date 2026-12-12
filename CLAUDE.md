@@ -65,8 +65,11 @@ fragment of it.
     `unet/gguf` already exists there. `make host-dirs` (run by `up`) creates
     the bind sources as you, since dockerd otherwise creates them as root.
     Runbook: `setup-ubuntu.md`.
-    The WSL-only targets (`lan-expose`, `compact-wsl`, keepalive) do not
-    apply there - on a native host the LAN reaches the ports directly.
+    `lan-check`/`lan-expose` branch on `IS_WSL` and run
+    `scripts/lan-native.sh` there (LAN-address probe, subnet ufw rules);
+    `compact-wsl` and the keepalive do not apply. Postgres and Redis publish
+    on 127.0.0.1 now (`DB_PUBLISH_HOST`/`REDIS_PUBLISH_HOST`): on a native
+    host every 0.0.0.0 publish is on the LAN, and Docker bypasses ufw.
 - `.py` edits do **not** hot-reload — neither the API nor the worker, despite
   `uvicorn --reload`. inotify does not cross the 9p mount. Restart the
   container. Jinja templates *are* the exception and reload per request.

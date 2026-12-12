@@ -76,6 +76,8 @@ gpu-health:
 	@docker exec sprite_generator python /app/scripts/check-gpu-health.py
 
 # Ports scripts/lan-expose.ps1 forwards by default. Keep the two lists in sync.
+# On a native host, lan-check/lan-expose run scripts/lan-native.sh instead:
+# no portproxy there, so it probes the LAN address and adds subnet-scoped ufw rules.
 LAN_PORTS := 8001 7860 8002 3000 3001
 
 # Are LAN clients (something2) able to reach us? Read-only, needs no elevation.
@@ -86,6 +88,9 @@ LAN_PORTS := 8001 7860 8002 3000 3001
 # clean. On 2026-09-28 something2 reported an error while the API log showed not
 # a single sdapi request -- the forwards for 8001 were simply missing.
 lan-check:
+ifneq ($(IS_WSL),yes)
+	@./scripts/lan-native.sh check $(LAN_PORTS)
+else
 	@ip=$$(hostname -I | awk '{print $$1}'); \
 	table=$$(netsh.exe interface portproxy show v4tov4 | tr -d '\r'); \
 	bad=0; \
@@ -97,6 +102,7 @@ lan-check:
 		fi; \
 	done; \
 	if [ $$bad -ne 0 ]; then echo "LAN clients cannot reach these ports. Run: make lan-expose"; exit 1; fi
+endif
 
 # Re-run scripts/lan-expose.ps1 elevated, from inside WSL. Pops a UAC prompt on
 # the Windows desktop. The elevated window closes when done, so its output is
@@ -107,11 +113,15 @@ lan-check:
 # by default: $p stays null, `exit $null` exits 0, and make carried on as if it
 # had worked. Hence -ErrorAction Stop and the try/catch.
 lan-expose:
+ifneq ($(IS_WSL),yes)
+	@./scripts/lan-native.sh expose $(LAN_PORTS)
+else
 	@script=$$(wslpath -w "$(CURDIR)/scripts/lan-expose.ps1"); \
 	echo "Approve the UAC prompt on the Windows desktop..."; \
 	powershell.exe -NoProfile -Command "try { \$$p = Start-Process powershell.exe -Verb RunAs -Wait -PassThru -ErrorAction Stop -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File ' + [char]34 + '$$script' + [char]34); exit \$$p.ExitCode } catch { \$$_.Exception.Message; exit 1 }" \
 		|| { echo "lan-expose.ps1 failed, or the UAC prompt was declined."; exit 1; }
 	@$(MAKE) --no-print-directory lan-check
+endif
 
 # Return space freed INSIDE the distro to the Windows drive. ext4.vhdx grows as
 # the distro writes and NEVER shrinks on its own, so `docker builder prune` and

@@ -98,7 +98,10 @@ services:
       # in-repo path only so a non-WSL checkout still works.
       - ${DB_DATA_DIR:-./db/data}:/var/lib/postgresql/data
     ports:
-      - "5432:5432"
+      # 127.0.0.1 by default. On a native host a 0.0.0.0 publish puts Postgres
+      # (default password) on the LAN, and Docker publishes bypass ufw.
+      # Containers reach it over the compose network either way.
+      - "${DB_PUBLISH_HOST:-127.0.0.1}:5432:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${DB_USER} -d ${DB_NAME}"]
       interval: 5s
@@ -111,7 +114,8 @@ services:
     image: redis:7-alpine
     container_name: redis_broker
     ports:
-      - "6379:6379"
+      # No auth on this broker - localhost only, same reasoning as db.
+      - "${REDIS_PUBLISH_HOST:-127.0.0.1}:6379:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
