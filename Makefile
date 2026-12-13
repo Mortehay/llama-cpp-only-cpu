@@ -19,6 +19,14 @@ IS_WSL := $(shell grep -qi microsoft /proc/version 2>/dev/null && echo yes || ec
 DOCKER_NVIDIA = $(shell (docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q nvidia || ls /etc/cdi/nvidia*.yaml /var/run/cdi/nvidia*.yaml >/dev/null 2>&1) && echo yes || echo no)
 
 ENV_FILE := compose/develop/.env
+# MODELS_DIR as the HOST sees it. Compose resolves a relative MODELS_DIR against
+# compose/develop/, but host-side scripts run from the repo root, where the same
+# `../../models` points two levels above the checkout - so models-warn reported
+# every required model missing while all of them sat on disk. Resolve it the way
+# compose does, with compose's own default (${MODELS_DIR:-../../models}).
+# Deferred (=), so it reads .env as it is when a target runs, after `make env`.
+ENV_MODELS_DIR = $(shell grep -E '^MODELS_DIR=' $(ENV_FILE) 2>/dev/null | tail -1 | cut -d= -f2-)
+HOST_MODELS_DIR = $(if $(filter /%,$(ENV_MODELS_DIR)),$(ENV_MODELS_DIR),compose/develop/$(or $(ENV_MODELS_DIR),../../models))
 SERVICE_NAME := collector
 # Services `make up` blocks on. Deliberately excludes open-webui/grafana, whose
 # own healthchecks take minutes to settle and shouldn't fail a start.
@@ -197,9 +205,8 @@ require-gpu:
 # stack actually needs. Starting the stack no longer pretends to provision it;
 # `make provision` does that, explicitly. See .ai/decisions/0014.
 models-warn:
-	@MODELS_DIR=$$(grep -E '^MODELS_DIR=' $(ENV_FILE) 2>/dev/null | cut -d= -f2-); \
-	out=$$(python3 scripts/check-models-manifest.py \
-	         $${MODELS_DIR:+--models-dir $$MODELS_DIR} 2>/dev/null \
+	@out=$$(python3 scripts/check-models-manifest.py \
+	         --models-dir "$(HOST_MODELS_DIR)" 2>/dev/null \
 	       | grep 'declared but not present' | grep '\[required\]' || true); \
 	if [ -n "$$out" ]; then \
 	    echo; \
@@ -397,9 +404,7 @@ turnaround3d:
 	@echo "sheet: images/_job_$(JOB)/t3d/sheet.png"
 
 test-models-manifest:
-	@MODELS_DIR=$$(grep -E '^MODELS_DIR=' $(ENV_FILE) 2>/dev/null | cut -d= -f2-); \
-	python3 scripts/check-models-manifest.py \
-		$${MODELS_DIR:+--models-dir $$MODELS_DIR}
+	python3 scripts/check-models-manifest.py --models-dir "$(HOST_MODELS_DIR)"
 
 # LEGACY. models.txt feeds the retired llama.cpp router (profile `legacy-llm`)
 # and nothing else; its last live entry was superseded by the brain in 0013.
