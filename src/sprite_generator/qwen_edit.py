@@ -1261,8 +1261,14 @@ def denoise_cells(cells: list, embeds: dict, seed: int = 0,
                   angles_scale: float = 1.0, cache_dir: str = "/models",
                   cfg_scale: float | None = None,
                   gguf_file: str | None = None,
-                  ref_size: int | None = None) -> dict:
+                  ref_size: int | None = None,
+                  extra_loras: list | None = None) -> dict:
     """Render every cell with ONE transformer load. Returns {key: PIL image}.
+
+    `extra_loras` is [{repo, weight, name, scale}] loaded beside the angles
+    and Lightning adapters - how engine=anypose (pose_engines) adds its pair.
+    None, the default, loads nothing extra, so every other caller is
+    unchanged.
 
     `ref_size` is the reference resolution (see `reference_area`); None keeps
     diffusers' 1024. build-sheet passes the size recorded in config.json.
@@ -1301,6 +1307,12 @@ def denoise_cells(cells: list, embeds: dict, seed: int = 0,
         pipe.load_lora_weights(ANGLES_LORA, weight_name=ANGLES_WEIGHT,
                                adapter_name="angles")
         adapters.append("angles"); weights.append(angles_scale)
+    for lo in extra_loras or ():
+        pipe.load_lora_weights(lo["repo"], weight_name=lo["weight"],
+                               adapter_name=lo["name"], cache_dir=cache_dir)
+        adapters.append(lo["name"]); weights.append(lo["scale"])
+        logger.info("extra LoRA %s/%s at %.2f", lo["repo"], lo["weight"],
+                    lo["scale"])
     # `and LIGHTNING_ENABLED` is the one-way env override: it can switch
     # Lightning off for an experiment, never on where the caller said no.
     use_lightning = with_lightning and LIGHTNING_ENABLED

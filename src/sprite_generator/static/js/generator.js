@@ -561,6 +561,7 @@ async function loadActionCatalog() {
     actionCatalog = await res.json();
     renderActions();
     renderSheetEngine();
+    renderEngineChoice();
     applyFrameLimit();
   } catch (e) {
     console.error('Could not load the action catalog:', e);
@@ -573,6 +574,34 @@ async function loadActionCatalog() {
 // everything else the library defines is offered unticked.
 const DEFAULT_ACTION = 'walk';
 
+
+// The renderer picker. Options are the server's list (engines.ENGINE_INFO),
+// with unavailable ones shown but disabled so a box missing weights says so
+// instead of hiding the option.
+function renderEngineChoice() {
+  const sel = document.getElementById('sheet-renderer');
+  const note = document.getElementById('sheet-renderer-note');
+  if (!sel || !actionCatalog || !actionCatalog.engines) return;
+  const def = actionCatalog.default_engine || 'diffusers';
+  sel.innerHTML = `<option value="">Default (${esc(def)})</option>`;
+  actionCatalog.engines.filter(e => e.name !== def).forEach(e => {
+    const o = document.createElement('option');
+    o.value = e.name;
+    o.disabled = !e.available;
+    o.textContent = e.label + (e.experimental ? ' — experimental' : '')
+      + (e.available ? '' : ' — not installed');
+    sel.appendChild(o);
+  });
+  const show = () => {
+    const e = actionCatalog.engines.find(x => x.name === sel.value);
+    if (!note) return;
+    note.innerText = !e ? '' : e.summary + (e.turnaround !== e.name
+      ? ` The direction views are drawn by ${e.turnaround}; only the action frames change.`
+      : '') + (e.available ? '' : ` Not installed: ${e.unavailable_reason}`);
+  };
+  sel.onchange = show;
+  show();
+}
 
 // Name the model this tab will load. The sheet lane has no model dropdown on
 // purpose - the editor is fixed by the task, not chosen per request (ADR 0005)
@@ -695,6 +724,8 @@ async function generateSheet() {
       cell: document.getElementById('sheet-cell').value,
       colors: parseInt(document.getElementById('sheet-colors').value, 10) || 24,
     };
+    const renderer = document.getElementById('sheet-renderer');
+    if (renderer && renderer.value) body.engine = renderer.value;
 
     const req = await fetch('/api/jobs', {
       method: 'POST',

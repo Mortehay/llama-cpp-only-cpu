@@ -607,10 +607,24 @@ export interface SheetEngine {
   unreadable?: string
 }
 
+/** One renderer a sheet job may name in `engine` (GET /api/action-catalog). */
+export interface SheetEngineOption {
+  name: string
+  label: string
+  summary: string
+  experimental: boolean
+  /** Which renderer draws the direction views; the pose engines reuse diffusers. */
+  turnaround: string
+  available: boolean
+  unavailable_reason: string | null
+}
+
 export interface ActionCatalog {
   actions: { id: string; label: string; max_frames: number }[]
   directions: { id: string; family: string }[]
   engine?: SheetEngine
+  engines?: SheetEngineOption[]
+  default_engine?: string
 }
 
 export interface RecentTask {

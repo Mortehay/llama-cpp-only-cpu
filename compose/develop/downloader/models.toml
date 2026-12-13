@@ -1020,3 +1020,97 @@ No image-to-3D. The 3D lane is retired per decisions/0016 - the rigging gate
 failed 0 of 2 with a clean control - so nothing on the live sprite path
 notices.
 """
+
+# --- Pose and video engines for the sheet conveyor (JobSpec engine=) ------
+# `anypose` and `wan-animate`, see pose_engines.py. Both are OPT-IN per job;
+# the default `diffusers` engine and `pose-skeleton` need none of these.
+
+[[model]]
+name = "anypose-lora"
+kind = "hf-cache"
+tier = "optional"
+repo = "lilylilith/AnyPose"
+allow = ["2511-AnyPose-base-000006250.safetensors",
+         "2511-AnyPose-helper-00006000.safetensors"]
+approx_gb = 0.60
+used_by = ["pose_engines.ANYPOSE_REPO"]
+why = """
+engine=anypose: pose transfer for Qwen-Image-Edit-2511 (picture 1 =
+character, picture 2 = pose). The conveyor feeds a stick-figure skeleton as
+picture 2. MEASURED WORSE than the same cells without it on pixel art
+(identity 0.099 vs 0.025, 2026-12-12) - engine=pose-skeleton is that.
+"""
+skipping = "engine=anypose answers 422 engine_unavailable. Nothing else uses it."
+
+[[model]]
+name = "wan22-i2v-high-q4ks"
+kind = "hf-cache"
+tier = "optional"
+repo = "QuantStack/Wan2.2-I2V-A14B-GGUF"
+allow = ["HighNoise/Wan2.2-I2V-A14B-HighNoise-Q4_K_S.gguf"]
+approx_gb = 8.75
+used_by = ["pose_engines.WAN_HIGH_GGUF"]
+why = """
+engine=wan-animate: the high-noise expert of Wan2.2 I2V A14B. Q4_K_S, not
+Q4_K_M: both experts stream from host RAM via group offload, and 2 x 8.75 GB
+leaves headroom in the RAM the worker sees.
+"""
+skipping = "engine=wan-animate answers 422 engine_unavailable."
+
+[[model]]
+name = "wan22-i2v-low-q4ks"
+kind = "hf-cache"
+tier = "optional"
+repo = "QuantStack/Wan2.2-I2V-A14B-GGUF"
+allow = ["LowNoise/Wan2.2-I2V-A14B-LowNoise-Q4_K_S.gguf"]
+approx_gb = 8.75
+used_by = ["pose_engines.WAN_LOW_GGUF"]
+why = "engine=wan-animate: the low-noise expert (detail and appearance)."
+skipping = "engine=wan-animate answers 422 engine_unavailable."
+
+[[model]]
+name = "wan22-i2v-companions"
+kind = "hf-cache"
+tier = "optional"
+repo = "Wan-AI/Wan2.2-I2V-A14B-Diffusers"
+allow = ["model_index.json", "scheduler/*", "text_encoder/*", "tokenizer/*",
+         "vae/*", "transformer/config.json", "transformer_2/config.json"]
+approx_gb = 11.9
+used_by = ["pose_engines.WAN_REPO"]
+why = """
+engine=wan-animate: the umt5-xxl text encoder, the Wan VAE, tokenizer and the
+two transformer CONFIGS the GGUF experts are loaded against. The 2 x 57 GB of
+bf16 transformer shards are deliberately NOT allow-listed.
+"""
+skipping = "engine=wan-animate answers 422 engine_unavailable."
+
+[[model]]
+name = "wan22-i2v-lightning"
+kind = "hf-cache"
+tier = "optional"
+repo = "lightx2v/Wan2.2-Lightning"
+allow = ["Wan2.2-I2V-A14B-4steps-lora-rank64-Seko-V1/high_noise_model.safetensors",
+         "Wan2.2-I2V-A14B-4steps-lora-rank64-Seko-V1/low_noise_model.safetensors"]
+approx_gb = 2.46
+used_by = ["pose_engines.WAN_LIGHTNING_REPO"]
+why = """
+engine=wan-animate: 4-step distillation, one LoRA per expert. Without it a
+14B clip is 40 steps x 2 CFG passes - hours per row on this card.
+"""
+skipping = "engine=wan-animate answers 422 engine_unavailable."
+
+[[model]]
+name = "wan22-pixel-animate"
+kind = "hf-cache"
+tier = "optional"
+repo = "styly-agents/Wan2-2-pixel-animate"
+allow = ["wan2.2_animate_adapter_model.safetensors"]
+approx_gb = 2.45
+used_by = ["pose_engines.WAN_PIXEL_REPO"]
+why = """
+engine=wan-animate: rank-256 LoRA trained on 226 pixel-art sprite animations
+(walk, idle, attack, cast). Without it 5 of 8 test cells came back with a
+painted backdrop (2026-12-12).
+"""
+skipping = "engine=wan-animate answers 422 engine_unavailable."
+notes = "The repo also ships an epoch-95 checkpoint of the same size; not fetched."

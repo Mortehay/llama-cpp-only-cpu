@@ -162,6 +162,78 @@ def quant_file(name: str, engine: str) -> str | None:
     return spec.get("comfyui" if engine == "comfyui-hq" else "diffusers")
 
 
+# Every engine a job may name, with what a caller needs to choose between
+# them. Served by GET /api/action-catalog (`engines`) so something2 and the
+# web UI read ONE list instead of hardcoding names. jobs.ENGINES is built
+# from these keys - add an engine here or nowhere.
+#
+# `turnaround` says which renderer draws the 8 direction views: the pose and
+# video engines change only the ACTION frames, the views are the default
+# lane's.
+ENGINE_INFO = {
+    "diffusers": {
+        "label": "Qwen-Image-Edit (default)",
+        "experimental": False, "turnaround": "diffusers",
+        "summary": "Pose described in text. The measured default lane.",
+    },
+    "comfyui-hq": {
+        "label": "Qwen-Image-Edit via ComfyUI (high quality)",
+        "experimental": False, "turnaround": "comfyui-hq",
+        "summary": "Higher precision, no distillation; hours per sheet.",
+    },
+    "pose-skeleton": {
+        "label": "Qwen-Image-Edit + pose skeleton",
+        "experimental": True, "turnaround": "diffusers",
+        "summary": "Each frame's pose is SHOWN as a stick figure instead of "
+                   "described. Fixed facing and frozen frames in the probe; "
+                   "~1.5x the cost per cell. Actions without an authored "
+                   "skeleton (death, sway, use; idle/cast/damage in profile; "
+                   "attack head-on) fall back to text per cell. Back views "
+                   "can lose identity (no face to anchor on).",
+    },
+    "anypose": {
+        "label": "Qwen-Image-Edit + pose skeleton + AnyPose LoRA",
+        "experimental": True, "turnaround": "diffusers",
+        "summary": "pose-skeleton plus the AnyPose LoRA pair. MEASURED WORSE "
+                   "on pixel art: colours drift (identity 0.099 vs 0.025 "
+                   "without it, every frame flagged). Kept for comparison; "
+                   "prefer pose-skeleton.",
+    },
+    "wan-animate": {
+        "label": "Wan2.2 image-to-video + pixel-animate LoRA",
+        "experimental": True, "turnaround": "diffusers",
+        "summary": "One short video clip per action and direction, sampled "
+                   "into frames, so a row's frames are drawn together: best "
+                   "identity and size consistency. ~2.4 min per clip. "
+                   "Frames cannot be redrawn individually.",
+    },
+}
+# Engines whose ACTION cells are Qwen renders and can be redrawn per cell.
+CELL_REDRAWABLE = ("diffusers", "comfyui-hq", "anypose", "pose-skeleton")
+
+
+def _hf_missing(pairs) -> list[str]:
+    """(repo, filename) pairs not in the local HF cache. No network."""
+    try:
+        from huggingface_hub import try_to_load_from_cache
+    except Exception as e:  # noqa: BLE001
+        return [f"huggingface_hub unavailable: {e}"]
+    cache = os.environ.get("HF_HUB_CACHE") or "/models"
+    out = []
+    for repo, name in pairs:
+        hit = try_to_load_from_cache(repo, name, cache_dir=cache)
+        if not isinstance(hit, str) or not os.path.isfile(hit):
+            out.append(f"{repo}/{name}")
+    return out
+
+
+def catalog() -> list[dict]:
+    """Every engine with whether it can run here, for the catalog route."""
+    return [{"name": k, **v, "available": unavailable_reason(k) is None,
+             "unavailable_reason": unavailable_reason(k)}
+            for k, v in ENGINE_INFO.items()]
+
+
 def comfy_reachable() -> tuple[bool, str]:
     """Is the ComfyUI server answering? Returns (ok, detail)."""
     try:
@@ -260,7 +332,20 @@ def unavailable_reason(engine: str) -> str | None:
     container still starting - and naming the wrong one sends an operator to
     the wrong place.
     """
-    if engine == "diffusers":
+    if engine in ("diffusers", "pose-skeleton"):
+        return None
+    if engine in ("anypose", "wan-animate"):
+        import pose_engines
+        missing = _hf_missing(pose_engines.anypose_weight_files()
+                              if engine == "anypose"
+                              else pose_engines.wan_weight_files())
+        if missing:
+            return (f"{len(missing)} weight file(s) not in the model cache: "
+                    f"{', '.join(missing)}. Fetch them with make provision "
+                    f"tier=all only=" + ("anypose-lora" if engine == "anypose"
+                    else "wan22-i2v-high-q4ks,wan22-i2v-low-q4ks,"
+                         "wan22-i2v-companions,wan22-i2v-lightning,"
+                         "wan22-pixel-animate"))
         return None
     if engine != "comfyui-hq":
         return f"unknown engine {engine!r}"
@@ -309,21 +394,44 @@ def provenance(engine: str, *, steps: int | None = None,
     load-bearing here - `angles_scale` pins pose as well as camera - so a name
     alone discards the number most likely to explain a bad sheet.
     """
-    if engine == "diffusers":
+    if engine == "wan-animate":
+        import pose_engines as pe
+        return {
+            "name": "wan-animate",
+            "model_file": f"{pe.WAN_HIGH_GGUF} + {pe.WAN_LOW_GGUF}",
+            "precision": "gguf",
+            "steps": pe.WAN_STEPS, "cfg": 1.0,
+            "clip_frames": pe.WAN_CLIP_FRAMES,
+            "loras": [{"name": pe.WAN_LIGHTNING_HIGH, "scale": 1.0},
+                      {"name": pe.WAN_LIGHTNING_LOW, "scale": 1.0},
+                      {"name": pe.WAN_PIXEL_WEIGHT, "scale": pe.WAN_PIXEL_SCALE,
+                       "on": pe.WAN_PIXEL_ON}],
+            # The direction views are the default lane's renders.
+            "turnaround": "diffusers",
+            **_body_plan_echo(body_plan),
+        }
+    if engine in ("diffusers", "anypose", "pose-skeleton"):
         # Imported lazily: this module is imported by the API process, which
         # must not pull torch in at import time.
         import qwen_edit
+        extra = []
+        if engine in ("anypose", "pose-skeleton"):
+            import pose_engines as pe
+            extra = [{"name": lo["weight"], "scale": lo["scale"]}
+                     for lo in pe.anypose_loras(engine)]
         return {
-            "name": "diffusers",
+            "name": engine,
+            **({"view_scale": pe.ANYPOSE_VIEW_SCALE}
+               if engine != "diffusers" else {}),
             "model_file": os.path.basename(qwen_edit.GGUF_FILE),
             "precision": "gguf",
             "steps": steps if steps is not None else qwen_edit.LIGHTNING_STEPS,
             "cfg": cfg if cfg is not None else 1.0,
-            "loras": loras if loras is not None else [
+            "loras": (loras if loras is not None else [
                 {"name": qwen_edit.ANGLES_WEIGHT, "scale": 1.0},
                 {"name": qwen_edit.LIGHTNING_WEIGHT,
                  "scale": qwen_edit.LIGHTNING_SCALE},
-            ],
+            ]) + extra,
             # The reference resolution the cells were ACTUALLY rendered at
             # (config.json's resolved value; 1024 for a sheet built before
             # the field existed). Omitted only when a caller passes nothing.

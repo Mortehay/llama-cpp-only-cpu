@@ -77,6 +77,18 @@
       -->
       <div id="sheet-engine" style="color: var(--muted); font-size: 13px; margin-bottom: 14px;"></div>
 
+      <!--
+        Which renderer draws the ACTION frames. Options come from
+        /api/action-catalog (`engines`), filled by renderEngineChoice(); the
+        empty value sends no `engine` field, so the default is byte-identical
+        to before this picker existed.
+      -->
+      <label for="sheet-renderer">Renderer</label>
+      <select id="sheet-renderer" class="select-field" style="margin-bottom: 6px;">
+        <option value="">Default</option>
+      </select>
+      <div id="sheet-renderer-note" style="color: var(--muted); font-size: 13px; margin-bottom: 14px;"></div>
+
       <label>Select Concept Image</label>
       <div class="core-grid" id="core-picker">
         <span style="color:var(--muted); font-size: 13px;">Loading cores...</span>

@@ -161,6 +161,63 @@ Submit body (every field optional except `concept_image`):
 }
 ```
 
+### `engine` - choosing the renderer, incl. three experimental ones (2026-12-12)
+
+Optional. **Omitting it is `"diffusers"`, unchanged forever** - no existing
+integration moves lanes without asking. Discover the choices at runtime:
+
+    GET /api/action-catalog  ->  "engines": [{name, label, summary,
+                                  experimental, turnaround, available,
+                                  unavailable_reason}],
+                                 "default_engine": "diffusers"
+
+| `engine` | action frames drawn by | notes |
+|---|---|---|
+| `diffusers` | Qwen-Image-Edit, pose described in text | the default |
+| `comfyui-hq` | Qwen-Image-Edit via ComfyUI, higher precision | hours per sheet |
+| `pose-skeleton` | Qwen-Image-Edit + a stick-figure **pose image** per frame | experimental, the better of the two pose engines; ~1.5x cost per cell. Actions with no authored skeleton for a view fall back to text **per cell** |
+| `anypose` | `pose-skeleton` + the AnyPose LoRA | experimental; **measured worse on pixel art**: colours drift (identity median 0.099 vs 0.025, every frame flagged). Kept for comparison |
+| `wan-animate` | Wan2.2 image-to-video clip per action x direction, sampled into frames | experimental; frames of a row come from ONE clip, so identity and size hold across the row |
+
+All three experimental engines draw the 8 **direction views** on the default
+lane, so `dir_*` references and mirrored west rows behave exactly as before.
+The atlas `engine` block names what drew the cells (`name`, LoRAs, and for
+the pose engines the `view_scale`).
+
+- An engine whose weights are not on the box is **422 +
+  `X-Error-Kind: engine_unavailable`**, not retryable. It never falls back.
+- **`wan-animate` frames cannot be redrawn one at a time** (`POST
+  /api/jobs/{id}/redraw` answers **409 + `X-Error-Kind: not_redrawable`**),
+  and the automatic redraw rounds are skipped for it: re-rendering one frame
+  of a clip would break the row. Re-roll a row with a new job and seed.
+- `estimated_seconds`: `wan-animate` ~145 s per clip (one 49-frame clip per
+  action x rendered direction); the pose engines are the measured diffusers
+  formula x1.5 on cells.
+- First measurements (one elf, 2026-12-12): `wan-animate` holds identity
+  and size across a row far better than either Qwen lane. 49-frame clips
+  and stronger wording raised walk leg motion 3.4 -> 12.9 per frame on the
+  front view and 14.8 -> 19.1 on the side, 0 frames flagged. Wording
+  matters: "arms swinging wide" made the front view spread its arms like
+  wings. Only `walk` is tuned; the other actions' wording is a first draft.
+  `pose-skeleton` moves more but drifts in size and can lose identity on
+  back views.
+- Full 8-action `wan-animate` sheet (elf, 2026-12-13, 40 clips, ~2h20m):
+  `death` is the strongest row (falls and holds the lying pose). attack /
+  cast / damage / use strike in the first half of their clip, so frames are
+  sampled from the clip's ACTIVE window, not evenly - evenly put half of
+  each row on the standing pose. `cast` painted floating rings/sparks off
+  the body while its motion text said "casting a spell"; reworded to body
+  motion only (hand back to the hip, open palm pushed forward at shoulder
+  height, lowered) on 2026-12-14. Same elf and seed: frames with detached
+  pieces 10/30 -> 0/30 (up to 24 blobs per frame -> 1), `identity`
+  fails 13 -> 9, and by eye no rings or sparks on any view. `identity`
+  flags ~40% of frames, mostly mid-action and lying poses judged against
+  the standing reference; read the picture, not the count.
+  A sheet's saved clips can be re-sampled without rendering
+  (`build-sheet.py wan-resample`).
+- Why they exist: `scripts/probe-pose-skeleton.py` docstring and
+  `src/sprite_generator/pose_engines.py`.
+
 ### `ref_size` - the reference resolution, default 768 (2026-11-09)
 
 Optional, `512 | 768 | 1024`, diffusers lane only (422 with

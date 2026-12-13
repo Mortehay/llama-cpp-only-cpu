@@ -152,6 +152,87 @@ def main() -> int:
           "a lane that silently degrades is indistinguishable from a lane "
           "that is broken")
 
+    print("\n== 9. the pose and video engines ==")
+    import pose_engines as pe
+    from PIL import Image, ImageDraw
+    for name in ("anypose", "pose-skeleton", "wan-animate"):
+        try:
+            s = jobs.JobSpec(concept_image="x.png", engine=name)
+            check(s.model_dump()["engine"] == name,
+                  f"{name}: accepted and survives model_dump")
+        except Exception as e:  # noqa: BLE001
+            check(False, f"{name}: accepted and survives model_dump", str(e))
+        why = engines.unavailable_reason(name)
+        check(why is None or "make provision" in why,
+              f"{name}: unavailable_reason is None or says how to fix it",
+              str(why))
+    names = [e["name"] for e in engines.catalog()]
+    check(set(names) == set(jobs.ENGINES),
+          "catalog lists exactly the engines JobSpec accepts", str(names))
+    check("wan-animate" not in engines.CELL_REDRAWABLE
+          and "anypose" in engines.CELL_REDRAWABLE
+          and "pose-skeleton" in engines.CELL_REDRAWABLE,
+          "wan-animate is not cell-redrawable; the pose engines are")
+    prov = engines.provenance("anypose")
+    check(prov["name"] == "anypose"
+          and any("AnyPose" in l["name"] for l in prov["loras"])
+          == (pe.ANYPOSE_LORA_SCALE > 0),
+          "anypose provenance names itself and its LoRAs", str(prov))
+    ps = engines.provenance("pose-skeleton")
+    check(ps["name"] == "pose-skeleton"
+          and not any("AnyPose" in l["name"] for l in ps["loras"])
+          and engines.unavailable_reason("pose-skeleton") is None,
+          "pose-skeleton: no AnyPose LoRA, needs no extra weights", str(ps))
+    check(engines.provenance("wan-animate")["name"] == "wan-animate",
+          "wan-animate provenance names itself")
+    check(engines.provenance("diffusers")["name"] == "diffusers"
+          and not any("AnyPose" in l["name"]
+                      for l in engines.provenance("diffusers")["loras"]),
+          "diffusers provenance unchanged (no AnyPose LoRA)")
+
+    # Frame sampling: right count, in range, increasing; a loop never
+    # repeats its closing frame, a one-shot ends on the clip's last frame.
+    for act, one in (("walk", False), ("attack", False), ("death", True)):
+        p = pe.pick_frames(49, 6, act, one)
+        check(len(p) == 6 and p == sorted(p) and len(set(p)) == 6
+              and 0 <= p[0] and p[-1] <= 48,
+              f"pick_frames {act}: 6 distinct increasing indices", str(p))
+    check(pe.pick_frames(49, 6, "walk", False)[-1] < 48,
+          "a cyclic row drops the clip's closing (== first) frame")
+    check(pe.pick_frames(49, 4, "death", True)[-1] == 48,
+          "a one-shot row ends on the held last frame")
+
+    # Pose-engine cells: a skeleton where one is authored, the default text
+    # cell (with its exact prompt) where not.
+    view = Image.new("RGB", (512, 512), "white")
+    ImageDraw.Draw(view).rectangle([220, 20, 290, 500], fill=(40, 90, 40))
+    views = {"e": view, "s": view, "n": view}
+
+    class QE:
+        @staticmethod
+        def angle_prompt(d):
+            return f"<cam {d}>"
+
+    def fallback(qe, v, act, d, f_i, pose):
+        return {"key": f"{act}|{d}|{f_i}", "image": v[d],
+                "prompt": f"{qe.angle_prompt(d)}, the character is {pose}"}
+
+    c = pe.anypose_cell(QE, views, "walk", "e", 0, "left leg forward",
+                        fallback)
+    check(c["pose_source"] == "skeleton" and isinstance(c["image"], list)
+          and len(c["image"]) == 2,
+          "pose cell walk e: two images (view + skeleton)")
+    c = pe.anypose_cell(QE, views, "death", "e", 0, "falling", fallback)
+    check(c["pose_source"] == "text"
+          and c["prompt"] == "<cam e>, the character is falling",
+          "pose cell death e: falls back to the default text cell")
+    check(pe.pose_cycle("walk", "back") is not None
+          and all(k.get(0) is None for k in pe.pose_cycle("walk", "back")),
+          "back-family skeletons carry no face keypoints")
+    check("wings" not in pe.wan_prompt("walk", "front")
+          and "close to the body" in pe.wan_prompt("walk", "front"),
+          "wan walk wording keeps the arms close (not 'wide')")
+
     print("\nFAILURES:", "none" if not FAILS else "")
     for f in FAILS:
         print("  -", f)
