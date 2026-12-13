@@ -253,3 +253,90 @@ async def text(request: Request, authorization: str | None = Header(default=None
     if "json" in res:
         out["json"] = res["json"]
     return out
+
+
+# --- Entity prompt writer (Entity Generation tab) ----------------------------
+#
+# The brain turns a rough idea ("spooky barrel", "fire salamander") into a
+# step-1 prompt. The rules below are the CLAUDE.md prompt tripwires, stated to
+# the model so it does not write the phrases that measurably break a core:
+#   - negations ("no frame") land in the conditioning; CLIP cannot apply "no"
+#   - "transparent background" makes the model paint the checkerboard
+#   - scene words / "ground" paint a backdrop the cutout then has to fight
+# `_core_prompt` still wraps whatever comes back ("one character alone...",
+# plain white background), so this only writes the SUBJECT description.
+
+ENTITY_KINDS = {
+    "character": "a humanoid character (hero, NPC, villager, soldier...)",
+    "creature": "a creature or monster (animal, beast, undead, elemental...)",
+    "prop": "a static object or prop (tree, barrel, crate, chest, rock, sign...)",
+    "item": "a small item or pickup (weapon, potion, key, coin, tool...)",
+    "auto": "whatever the idea describes",
+}
+
+ENTITY_SYSTEM = """You write image-generation prompts for single pixel-art game entities \
+in a medieval fantasy RPG. Output ONE prompt describing ONE subject.
+
+Rules:
+- Comma-separated descriptive phrases, 12 to 40 words, one line.
+- Start with the subject noun phrase, then shape/silhouette, colours, materials, \
+clothing or surface details, and one or two distinctive features.
+- Describe only what IS there. Never write negations ("no", "without", "not").
+- Never mention background, scene, ground, floor, shadow, frame, border, card, \
+transparency, text, or multiple views.
+- Exactly one subject: no companions, no groups, no item sheets.
+- Characters and creatures: full body, clear readable silhouette.
+- Props and items: the object alone, whole and upright, readable silhouette.
+- You may end with "pixel art". Do not add quality tags like "masterpiece" or "4k"."""
+
+ENTITY_SCHEMA = {
+    "type": "object",
+    "properties": {"prompt": {"type": "string", "minLength": 3, "maxLength": 400}},
+    "required": ["prompt"],
+    "additionalProperties": False,
+}
+
+
+@router.post("/api/entity-prompt")
+async def entity_prompt(request: Request, authorization: str | None = Header(default=None)):
+    """{idea, kind?, model?} -> {prompt, model}. Uses the brain; no image GPU work.
+
+    Busy/switching behaves like /api/text: 503/409 with Retry-After at once.
+    """
+    principal = auth.require(authorization, "generate")
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=422, detail="body must be JSON")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=422, detail="body must be a JSON object")
+    idea = body.get("idea")
+    kind = body.get("kind") or "auto"
+    brain = body.get("model")
+    if not isinstance(idea, str) or not idea.strip():
+        raise HTTPException(status_code=422, detail="idea is required")
+    if len(idea) > 1000:
+        raise HTTPException(status_code=422, detail="idea over 1000 characters")
+    if kind not in ENTITY_KINDS:
+        raise HTTPException(status_code=422,
+                            detail=f"kind must be one of {', '.join(ENTITY_KINDS)}")
+    if brain is not None and not isinstance(brain, str):
+        raise HTTPException(status_code=422, detail="model must be a string")
+
+    user = (f"Entity type: {ENTITY_KINDS[kind]}\n"
+            f"Idea: {idea.strip()}\n\n"
+            'Reply with JSON: {"prompt": "..."}')
+    caller = generations.describe_caller(principal, request)
+    from starlette.concurrency import run_in_threadpool
+    try:
+        res = await run_in_threadpool(
+            run_text, prompt=user, system=ENTITY_SYSTEM, schema=ENTITY_SCHEMA,
+            temperature=0.8, max_tokens=300, brain=brain, caller=caller,
+            route="/api/entity-prompt")
+    except TextRefused as e:
+        raise e.http()
+    out = (res.get("json") or {}).get("prompt") or res.get("text") or ""
+    out = " ".join(out.split()).strip().strip('"')
+    if not out:
+        raise HTTPException(status_code=502, detail="the brain returned an empty prompt")
+    return {"prompt": out, "model": res.get("model"), "kind": kind}

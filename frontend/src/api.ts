@@ -1420,7 +1420,15 @@ export const textApi = {
   /** Blocks until answered. Busy is a 503/409 straight away, never a queue. */
   complete: (body: TextBody) =>
     request<TextAnswer>('/api/text', { method: 'POST', body: JSON.stringify(body) }),
+  /** The brain writes a step-1 entity prompt from a rough idea. Busy = 503/409. */
+  entityPrompt: (idea: string, kind: EntityKind) =>
+    request<{ prompt: string; model: string; kind: EntityKind }>('/api/entity-prompt', {
+      method: 'POST',
+      body: JSON.stringify({ idea, kind }),
+    }),
 }
+
+export type EntityKind = 'auto' | 'character' | 'creature' | 'prop' | 'item'
 
 export const audioApi = {
   styles: (kind?: string) =>
