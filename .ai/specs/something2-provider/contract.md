@@ -205,9 +205,14 @@ the pose engines the `view_scale`).
   `death` is the strongest row (falls and holds the lying pose). attack /
   cast / damage / use strike in the first half of their clip, so frames are
   sampled from the clip's ACTIVE window, not evenly - evenly put half of
-  each row on the standing pose. `cast` paints floating rings/sparks off the
-  body. `identity` flags ~40% of frames, mostly mid-action and lying poses
-  judged against the standing reference; read the picture, not the count.
+  each row on the standing pose. `cast` painted floating rings/sparks off
+  the body while its motion text said "casting a spell"; reworded to body
+  motion only (hand back to the hip, open palm pushed forward at shoulder
+  height, lowered) on 2026-12-14. Same elf and seed: frames with detached
+  pieces 10/30 -> 0/30 (up to 24 blobs per frame -> 1), `identity`
+  fails 13 -> 9, and by eye no rings or sparks on any view. `identity`
+  flags ~40% of frames, mostly mid-action and lying poses judged against
+  the standing reference; read the picture, not the count.
   A sheet's saved clips can be re-sampled without rendering
   (`build-sheet.py wan-resample`).
 - Why they exist: `scripts/probe-pose-skeleton.py` docstring and

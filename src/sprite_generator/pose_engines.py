@@ -304,7 +304,15 @@ ACTION_MOTION = {
     "idle": "standing idle, breathing gently",
     "sway": "swaying gently from side to side",
     "attack": "attacking with a strong strike, then returning to stance",
-    "cast": "casting a spell with both hands, then returning to stance",
+    # Body motion only. "casting a spell" drew rings and sparks floating
+    # away from the figure on the full elf sheet (2026-12-12): the clip has
+    # no negative prompt (guidance 1.0) and the cutout keeps whatever is
+    # painted. Same rule as action_prompts.json
+    # `_readme.sheet_frames.effects_stay_on_the_body` - never name the
+    # effect, and never write "no glow" either, which asks for one.
+    "cast": "drawing one hand back to the hip, then pushing the open palm "
+            "forward at shoulder height and holding it there, then lowering "
+            "the arm back to stance",
     "damage": "recoiling from a hit, then recovering",
     "use": "reaching out and using an object, then returning to stance",
     "death": "collapsing and falling down, lying still at the end",
