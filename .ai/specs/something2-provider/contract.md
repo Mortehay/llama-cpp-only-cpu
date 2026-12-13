@@ -201,6 +201,15 @@ the pose engines the `view_scale`).
   wings. Only `walk` is tuned; the other actions' wording is a first draft.
   `pose-skeleton` moves more but drifts in size and can lose identity on
   back views.
+- Full 8-action `wan-animate` sheet (elf, 2026-12-13, 40 clips, ~2h20m):
+  `death` is the strongest row (falls and holds the lying pose). attack /
+  cast / damage / use strike in the first half of their clip, so frames are
+  sampled from the clip's ACTIVE window, not evenly - evenly put half of
+  each row on the standing pose. `cast` paints floating rings/sparks off the
+  body. `identity` flags ~40% of frames, mostly mid-action and lying poses
+  judged against the standing reference; read the picture, not the count.
+  A sheet's saved clips can be re-sampled without rendering
+  (`build-sheet.py wan-resample`).
 - Why they exist: `scripts/probe-pose-skeleton.py` docstring and
   `src/sprite_generator/pose_engines.py`.
 

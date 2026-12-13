@@ -926,6 +926,15 @@ def _actions_denoise_wan(a, cfg, plan, views):
     clips = _wan_clips(cfg, plan, views)
     frames = pose_engines.wan_render(
         clips, torch.load(_embeds_path(a.work, "wan")), size=cfg["size"])
+    _write_wan_cells(a, cfg, plan, frames, save_clips=True)
+
+
+def _write_wan_cells(a, cfg, plan, frames, save_clips=False):
+    """Sample each row's clip into cells, score and save them. Shared by the
+    render stage and wan-resample, so both pick frames the same way."""
+    import pose_engines
+    import sheet_qc
+
     scores = _load_scores(a.work, cfg)
     refs = _references(a.work, cfg)
     per_row = {}
@@ -935,25 +944,55 @@ def _actions_denoise_wan(a, cfg, plan, views):
     for (act, d), idxs in per_row.items():
         clip = frames[f"{act}|{d}"]
         picks = pose_engines.pick_frames(len(clip), len(idxs), act,
-                                         action_lib.one_shot(act))
+                                         action_lib.one_shot(act),
+                                         frames=clip)
         for f_i, ci in zip(sorted(idxs), picks):
             img = clip[ci].convert("RGB")
             metrics, cut = sheet_qc.analyse(img, refs.get(d))
             img.save(_raw_path(a.work, act, d, f_i))
             cut.save(_cut_path(a.work, act, d, f_i))
+            # Re-sampling REPLACES the cell's record: attempt 0 is "what the
+            # clip gave", and there is no other attempt for a clip cell.
+            scores["cells"].pop(_key(act, d, f_i), None)
             _record(scores, act, d, f_i, attempt=0, seed=cfg["seed"],
                     metrics=metrics)
+            scores["cells"][_key(act, d, f_i)]["clip_frame"] = int(ci)
             written += 1
-        # Keep the whole clip: it is the only record of what the sampled
-        # frames were cut from, and a second sampling needs no GPU.
-        os.makedirs(os.path.join(a.work, "clips"), exist_ok=True)
-        clip[0].save(os.path.join(a.work, "clips", f"{act}_{d}.webp"),
-                     save_all=True, append_images=clip[1:], duration=62,
-                     loop=0)
+        if save_clips:
+            # Keep the whole clip: it is the only record of what the sampled
+            # frames were cut from, and a re-sampling needs no render.
+            os.makedirs(os.path.join(a.work, "clips"), exist_ok=True)
+            clip[0].save(os.path.join(a.work, "clips", f"{act}_{d}.webp"),
+                         save_all=True, append_images=clip[1:], duration=62,
+                         loop=0, lossless=True)
     _save_scores(a.work, scores)
     log.info("wan-animate: wrote %d cell(s) from %d clip(s); %d flagged %s",
-             written, len(clips), len(_failing(scores)),
+             written, len(frames), len(_failing(scores)),
              _by_check(scores) or "")
+
+
+def stage_wan_resample(a):
+    """Re-pick a wan-animate sheet's cells from its SAVED clips - no render.
+
+    For when the frame-picking rule changes: the clips are the expensive
+    part (~2.4 min each) and they are on disk. Cutout + scoring still runs
+    (BiRefNet), then compose as usual.
+    """
+    from PIL import ImageSequence
+    with open(_cfg_path(a.work)) as f:
+        cfg = json.load(f)
+    if cfg.get("engine") != "wan-animate":
+        raise SystemExit("wan-resample is for engine=wan-animate sheets")
+    plan = _action_plan(cfg)
+    frames = {}
+    for act, d, _f, _p in plan:
+        k = f"{act}|{d}"
+        if k in frames:
+            continue
+        path = os.path.join(a.work, "clips", f"{act}_{d}.webp")
+        frames[k] = [im.convert("RGB")
+                     for im in ImageSequence.Iterator(Image.open(path))]
+    _write_wan_cells(a, cfg, plan, frames)
 
 
 def _redraw_targets(scores, cfg, whole_rows: bool):
@@ -1512,6 +1551,7 @@ def main():
                          "on the concept propagates into every cell")
 
     td = sub.add_parser("turnaround-denoise")
+    ws = sub.add_parser("wan-resample")
 
     ae = sub.add_parser("actions-encode")
     ae.add_argument("--actions", default="walk")
@@ -1562,7 +1602,7 @@ def main():
     # EVERY subparser, including the redraw ones. They were added without it
     # and died on "unrecognized arguments: --work" the first time the
     # conveyor reached them - after the whole action pass had been paid for.
-    for sp in (te, td, ae, ad, rd, xe, xr, co):
+    for sp in (te, td, ws, ae, ad, rd, xe, xr, co):
         sp.add_argument("--work", default="/app/images/_work")
 
     a = p.parse_args()
@@ -1571,6 +1611,7 @@ def main():
 
     run = {"turnaround-encode": stage_turnaround_encode,
            "turnaround-denoise": stage_turnaround_denoise,
+           "wan-resample": stage_wan_resample,
            "actions-encode": stage_actions,
            "actions-denoise": stage_actions_denoise,
            "actions-redraw": stage_actions_redraw,

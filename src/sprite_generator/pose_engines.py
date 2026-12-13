@@ -346,17 +346,41 @@ def anypose_weight_files() -> list[tuple[str, str]]:
     return [(ANYPOSE_REPO, w) for w in ANYPOSE_WEIGHTS]
 
 
-def pick_frames(n_clip: int, count: int, action: str, one_shot: bool):
+def active_window(frames, rel: float = 0.25):
+    """(first, last) clip indices where the figure is clearly away from its
+    starting pose, or None when the clip barely moves.
+
+    Measured 2026-12-12 on a full elf sheet: attack, cast and use strike in
+    the FIRST half of a 49-frame clip and spend the rest back in stance, so
+    sampling the whole clip evenly put half of every row on the same
+    standing pose. Deviation from frame 0 finds the part worth sampling.
+    """
+    g = [np.asarray(f.convert("L").resize((128, 128)), dtype=np.float32)
+         for f in frames]
+    dev = np.array([np.abs(x - g[0]).mean() for x in g])
+    peak = float(dev.max())
+    if peak < 1.0:
+        return None
+    on = np.nonzero(dev > rel * peak)[0]
+    return int(on[0]), int(on[-1])
+
+
+def pick_frames(n_clip: int, count: int, action: str, one_shot: bool,
+                frames=None):
     """Indices into a clip for `count` sheet frames.
 
     Cyclic: the clip ends on its first frame, so sample [0, n) and drop the
     duplicate end. One-shot: end ON the last frame (the held pose). Other
-    actions start and end in stance: skip both ends so every frame moves.
+    actions start and end in stance: given the clip's `frames`, sample the
+    ACTIVE window (active_window) end to end; without them, skip both ends.
     """
     if one_shot:
         return [round(x) for x in np.linspace(0, n_clip - 1, count + 1)[1:]]
     if action in CYCLIC:
         return [round(x) for x in np.linspace(0, n_clip - 1, count + 1)[:-1]]
+    win = active_window(frames) if frames is not None else None
+    if win and win[1] - win[0] + 1 >= count:
+        return [round(x) for x in np.linspace(win[0], win[1], count)]
     return [round(x) for x in np.linspace(0, n_clip - 1, count + 2)[1:-1]]
 
 
