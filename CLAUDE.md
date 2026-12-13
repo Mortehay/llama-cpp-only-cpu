@@ -268,6 +268,14 @@ fragment of it.
   default 35B is hybrid (`--n-cpu-moe 24`, ~8.3 GB VRAM, experts in RAM);
   `--n-cpu-moe 16` measured 0.3 GB of card left - do not "speed it up" there.
   `llm_engine` is retired to the `legacy-llm` compose profile.
+  - **The one exception is `brain_cpu.py`** (2026-12-14): a second
+    llama-server, child of the API process, `-ngl 0` and
+    `CUDA_VISIBLE_DEVICES=""`, on port 8098. It is safe outside the gateway
+    only because the `sprite-generator` container has NO GPU. Give that
+    container the card and this becomes the wedge. It serves `/api/entity-prompt`
+    (Qwen3-VL-8B, ~9 s/prompt warm, ~5 GB RAM, exits after 300 s idle) so a
+    prompt never waits behind a sheet build. Short answers only: CPU decode is
+    ~4.4 tok/s.
 - **A model gateway decides who gets the card** (`model_gateway.py`, spec
   `.ai/specs/model-gateway/`). A job for a non-active model is *deferred* — a
   Celery retry of the same task id every `MODEL_GATEWAY_RECHECK_S`, row text

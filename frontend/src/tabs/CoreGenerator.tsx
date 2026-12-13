@@ -83,7 +83,7 @@ export default function CoreGenerator() {
   async function writePrompt() {
     setWriting(true)
     setError(null)
-    setStatus('Asking the brain - a cold load can take ~40 s; refused at once if the card is busy.')
+    setStatus('Writing on the CPU (does not wait for the GPU) - ~10-30 s, longer on the first call.')
     try {
       const r = await textApi.entityPrompt(idea.trim(), kind)
       setPrompt(r.prompt)
@@ -138,16 +138,16 @@ export default function CoreGenerator() {
 
         <div className="row tight">
           <div style={{ flex: '3 1 260px' }}>
-            <label htmlFor="idea">Idea (the LLM writes the prompt)</label>
+            <label htmlFor="idea">Idea (the LLM writes the prompt; empty = random)</label>
             <input
               id="idea"
               type="text"
               value={idea}
               onChange={(e) => setIdea(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && idea.trim() && !writing) void writePrompt()
+                if (e.key === 'Enter' && !writing) void writePrompt()
               }}
-              placeholder="old mossy barrel, fire salamander, dwarf blacksmith…"
+              placeholder="old mossy barrel, fire salamander… or leave empty for a random one"
             />
           </div>
           <div style={{ flex: '1 1 140px' }}>
@@ -163,10 +163,11 @@ export default function CoreGenerator() {
           <div style={{ flex: '0 0 auto', alignSelf: 'flex-end' }}>
             <button
               className="btn ghost"
-              disabled={writing || !idea.trim()}
+              disabled={writing}
               onClick={() => void writePrompt()}
+              title={idea.trim() ? undefined : 'No idea given: the LLM invents a random entity of the chosen kind'}
             >
-              {writing ? 'Writing…' : '✨ Generate prompt'}
+              {writing ? 'Writing…' : idea.trim() ? '✨ Generate prompt' : '🎲 Random prompt'}
             </button>
           </div>
         </div>

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import os
+import random
 import time
 
 from fastapi import APIRouter, Header, HTTPException, Request
@@ -207,6 +208,38 @@ def run_text(*, prompt: str, system: str | None = None, schema: dict | None = No
     return result
 
 
+def run_text_cpu(*, prompt: str, system: str | None = None, schema: dict | None = None,
+                 temperature: float = 0.7, max_tokens: int = 512,
+                 caller: dict | None = None, route: str = "/api/text") -> dict:
+    """run_text's shape, on the CPU brain (brain_cpu.py): no gateway, no
+    worker, no GPU - so it answers while a GPU job holds the card. Slower per
+    token, so only for short answers. Raises TextRefused."""
+    import brain_cpu
+    from brain_engine import BrainError
+
+    started = time.time()
+    params = {"system": system, "schema": schema, "temperature": temperature,
+              "max_tokens": max_tokens, "engine": "cpu"}
+    messages = ([{"role": "system", "content": system}] if system else []) + \
+               [{"role": "user", "content": prompt}]
+    try:
+        res = brain_cpu.complete(messages, schema=schema, temperature=temperature,
+                                 max_tokens=max_tokens)
+    except BrainError as e:
+        generations.record(kind="text", status="failed", route=route,
+                           served_from="generated", prompt=prompt,
+                           model=brain_cpu.NAME, error=str(e), params=params,
+                           caller=caller, duration_ms=(time.time() - started) * 1000)
+        status = STATUS_OF_KIND.get(e.kind, 502)
+        raise TextRefused(status, e.kind, str(e), 30 if status == 503 else None)
+    generations.record(kind="text", status="done", route=route,
+                       served_from="generated", prompt=prompt, model=brain_cpu.NAME,
+                       params={**params, "reply": (res.get("text") or "")[:32768],
+                               "timings": res.get("timings"), "usage": res.get("usage")},
+                       caller=caller, duration_ms=(time.time() - started) * 1000)
+    return res
+
+
 # --- HTTP -------------------------------------------------------------------
 
 @router.get("/api/text/models")
@@ -284,10 +317,23 @@ clothing or surface details, and one or two distinctive features.
 - Describe only what IS there. Never write negations ("no", "without", "not").
 - Never mention background, scene, ground, floor, shadow, frame, border, card, \
 transparency, text, or multiple views.
+- Describe the subject only, never its surroundings or where it is: no water, \
+sky, grass, terrain, weather, or "in a ..." / "floating in ..." / "standing on ..." phrases.
 - Exactly one subject: no companions, no groups, no item sheets.
 - Characters and creatures: full body, clear readable silhouette.
 - Props and items: the object alone, whole and upright, readable silhouette.
 - You may end with "pixel art". Do not add quality tags like "masterpiece" or "4k"."""
+
+# An empty idea means "surprise me". At one fixed instruction the brain
+# returns the same few favourites (a knight, a goblin, a chest) every time, so
+# a random setting is drawn per request to push it somewhere different.
+ENTITY_THEMES = [
+    "a misty swamp", "a scorching desert", "the frozen north", "an ancient crypt",
+    "a deep enchanted forest", "a volcanic wasteland", "a fishing village on the coast",
+    "a royal court", "a goblin war camp", "a dwarven mine", "a wizard's tower",
+    "a haunted ruin", "a bustling market town", "a mountain monastery",
+    "a pirate harbour", "an elven grove", "a farmland village", "a sunken temple",
+]
 
 ENTITY_SCHEMA = {
     "type": "object",
@@ -299,7 +345,9 @@ ENTITY_SCHEMA = {
 
 @router.post("/api/entity-prompt")
 async def entity_prompt(request: Request, authorization: str | None = Header(default=None)):
-    """{idea, kind?, model?} -> {prompt, model}. Uses the brain; no image GPU work.
+    """{idea?, kind?, model?} -> {prompt, model}. Uses the brain; no image GPU work.
+
+    An empty or missing idea invents a random entity of `kind`.
 
     Busy/switching behaves like /api/text: 503/409 with Retry-After at once.
     """
@@ -310,11 +358,11 @@ async def entity_prompt(request: Request, authorization: str | None = Header(def
         raise HTTPException(status_code=422, detail="body must be JSON")
     if not isinstance(body, dict):
         raise HTTPException(status_code=422, detail="body must be a JSON object")
-    idea = body.get("idea")
+    idea = body.get("idea") or ""
     kind = body.get("kind") or "auto"
     brain = body.get("model")
-    if not isinstance(idea, str) or not idea.strip():
-        raise HTTPException(status_code=422, detail="idea is required")
+    if not isinstance(idea, str):
+        raise HTTPException(status_code=422, detail="idea must be a string")
     if len(idea) > 1000:
         raise HTTPException(status_code=422, detail="idea over 1000 characters")
     if kind not in ENTITY_KINDS:
@@ -323,16 +371,32 @@ async def entity_prompt(request: Request, authorization: str | None = Header(def
     if brain is not None and not isinstance(brain, str):
         raise HTTPException(status_code=422, detail="model must be a string")
 
-    user = (f"Entity type: {ENTITY_KINDS[kind]}\n"
-            f"Idea: {idea.strip()}\n\n"
+    if idea.strip():
+        task = f"Idea: {idea.strip()}"
+        temperature = 0.8
+    else:
+        theme = random.choice(ENTITY_THEMES)
+        task = (f"No idea was given: invent an original, specific entity that "
+                f"would be found in {theme}. Avoid generic picks like a plain "
+                f"knight, goblin or treasure chest.")
+        temperature = 1.0
+    user = (f"Entity type: {ENTITY_KINDS[kind]}\n{task}\n\n"
             'Reply with JSON: {"prompt": "..."}')
     caller = generations.describe_caller(principal, request)
     from starlette.concurrency import run_in_threadpool
     try:
-        res = await run_in_threadpool(
-            run_text, prompt=user, system=ENTITY_SYSTEM, schema=ENTITY_SCHEMA,
-            temperature=0.8, max_tokens=300, brain=brain, caller=caller,
-            route="/api/entity-prompt")
+        if brain:
+            # An explicit GPU brain: the gated path, refused while the card is busy.
+            res = await run_in_threadpool(
+                run_text, prompt=user, system=ENTITY_SYSTEM, schema=ENTITY_SCHEMA,
+                temperature=temperature, max_tokens=300, brain=brain, caller=caller,
+                route="/api/entity-prompt")
+        else:
+            # Default: the CPU brain, so a prompt never waits for a sheet build.
+            res = await run_in_threadpool(
+                run_text_cpu, prompt=user, system=ENTITY_SYSTEM, schema=ENTITY_SCHEMA,
+                temperature=temperature, max_tokens=300, caller=caller,
+                route="/api/entity-prompt")
     except TextRefused as e:
         raise e.http()
     out = (res.get("json") or {}).get("prompt") or res.get("text") or ""

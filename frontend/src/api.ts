@@ -146,6 +146,15 @@ export class ApiError extends Error {
  */
 function describeDetail(detail: unknown): string {
   if (typeof detail === 'string') return detail
+  // The brain routes (/api/text, /api/entity-prompt) refuse with
+  // {reason, detail, retry_after_s}: show the sentence, not the JSON.
+  if (detail && typeof detail === 'object' && !Array.isArray(detail)) {
+    const d = detail as { reason?: unknown; detail?: unknown; retry_after_s?: unknown }
+    if (typeof d.detail === 'string') {
+      const retry = typeof d.retry_after_s === 'number' ? ` Try again in ~${d.retry_after_s} s.` : ''
+      return (d.reason === 'busy' ? 'GPU busy - ' : '') + d.detail + retry
+    }
+  }
   if (!Array.isArray(detail)) return JSON.stringify(detail)
 
   return detail
