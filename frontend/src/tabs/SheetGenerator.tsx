@@ -45,6 +45,9 @@ export default function SheetGenerator() {
   const [cell, setCell] = useState('48x64')
   const [colors, setColors] = useState(24)
   const [styleProfile, setStyleProfile] = useState('')
+  // Which renderer draws the action frames. '' = the server default, so a
+  // job submitted without touching this is byte-identical to before.
+  const [engineName, setEngineName] = useState('')
 
   const [jobId, setJobId] = useState<string | null>(() => {
     try {
@@ -133,6 +136,7 @@ export default function SheetGenerator() {
         cell,
         colors,
         style_profile: styleProfile || null,
+        ...(engineName ? { engine: engineName } : {}),
       })
       setJobId(res.job_id)
       try {
@@ -336,6 +340,35 @@ export default function SheetGenerator() {
             />
           </div>
         </div>
+
+        <div className="spacer" />
+        <label htmlFor="sheet-engine">Renderer</label>
+        <select
+          id="sheet-engine"
+          value={engineName}
+          onChange={(e) => setEngineName(e.target.value)}
+        >
+          <option value="">Default ({catalog.data?.default_engine ?? 'diffusers'})</option>
+          {catalog.data?.engines
+            ?.filter((x) => x.name !== (catalog.data?.default_engine ?? 'diffusers'))
+            .map((x) => (
+              <option key={x.name} value={x.name} disabled={!x.available}>
+                {x.label}
+                {x.experimental ? ' — experimental' : ''}
+                {x.available ? '' : ' — not installed'}
+              </option>
+            ))}
+        </select>
+        {engineName && (() => {
+          const sel = catalog.data?.engines?.find((x) => x.name === engineName)
+          return sel ? (
+            <div className="note info" style={{ marginTop: 10 }}>
+              {sel.summary}
+              {sel.turnaround !== sel.name &&
+                ` The direction views are drawn by ${sel.turnaround}; only the action frames change.`}
+            </div>
+          ) : null
+        })()}
 
         <div className="spacer" />
         <label htmlFor="style-profile">Style profile</label>

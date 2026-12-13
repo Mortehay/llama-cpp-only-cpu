@@ -107,7 +107,11 @@ def _require_auth(authorization: str | None, scope: str = "read"):
 # The renderers a sheet can be drawn with. `diffusers` is the lane that has
 # always existed; `comfyui-hq` is the quality lane. Kept as data rather than a
 # literal in the validator so `main.py` and the gateway read one list.
-ENGINES = ("diffusers", "comfyui-hq")
+#
+# Built from engines.ENGINE_INFO, which also describes each one for the
+# catalog route - one list, so the validator and what callers are told can
+# never disagree.
+ENGINES = tuple(engines.ENGINE_INFO)
 
 # The engine a caller gets when they say nothing, which must stay `diffusers`
 # forever: every existing something2 integration omits the field, and changing
@@ -406,6 +410,15 @@ class JobSpec(BaseModel):
             # Measured on 2 jobs only: ~190 s/cell at 6 steps, Q6_K.
             per = 190.0 * (self.steps or engines.HQ_STEPS) / 6
             return int(270 + (cells + refs) * per)
+        if self.engine == "wan-animate":
+            # Measured 2026-12-12 on small jobs (elf, walk e+s): one 49-frame
+            # 512 px clip per action x rendered direction at 4 steps takes
+            # ~145 s on streamed Q4_K_S experts (8 more clips of a full sheet
+            # measured 138-142 s), plus ~60 s to load both and ~20 s to
+            # encode. The turnaround is the default lane's.
+            clips = len(self.actions) * len(rendered)
+            ref_per = 7.4 * 4 + 0.8
+            return int(270 + 80 + clips * 145 + refs * ref_per)
         steps = self.steps or 4
         per = (7.4 * steps + 0.8) * engines.REF_COST[
             self.ref_size or engines.REF_SIZE]
@@ -413,6 +426,10 @@ class JobSpec(BaseModel):
             per *= 2          # a second (negative) pass per step
         if self.quant and engines.QUANTS.get(self.quant, {}).get("needs_offload"):
             per *= 2.3        # group offload: 68.8 vs 30.1 s/cell measured
+        if self.engine in ("anypose", "pose-skeleton"):
+            # Second reference image: 22.6 -> ~34 s/cell measured
+            # (scripts/probe-pose-skeleton.py). References are unaffected.
+            return int(270 + cells * per * 1.5 + refs * per)
         return int(270 + (cells + refs) * per)
 
 
@@ -596,7 +613,7 @@ def create_job(spec: JobSpec, request: Request,
         # The size this job WILL render at, resolved now so a caller that
         # omitted the field can see the default it got.
         "ref_size": (spec.ref_size or engines.REF_SIZE
-                     if spec.engine == DEFAULT_ENGINE else None),
+                     if spec.engine != "comfyui-hq" else None),
         "poll": f"/api/jobs/{job_id}",
     }
 
@@ -737,7 +754,10 @@ def validate_guidance(spec) -> None:
     exist. Every message says the job was NOT queued, because a caller's
     retry logic needs to know no concept was consumed.
     """
-    if spec.engine != DEFAULT_ENGINE:
+    # Every lane except comfyui-hq renders through qwen_edit.denoise_cells
+    # (the pose engines' cells, and wan-animate's turnaround), so the same
+    # clamp and the same refusal apply to them.
+    if spec.engine == "comfyui-hq":
         return
     if spec.guidance and (spec.cfg is None or spec.cfg <= 1.0):
         raise HTTPException(
@@ -1174,6 +1194,13 @@ def redraw_frames(job_id: str, spec: RedrawSpec, request: Request,
                    "frame cannot be re-rendered; rebuild the sheet")
 
     pspec = parent["spec"] if isinstance(parent["spec"], dict) else {}
+    if pspec.get("engine", DEFAULT_ENGINE) not in engines.CELL_REDRAWABLE:
+        raise HTTPException(
+            status_code=409,
+            detail=f"engine {pspec.get('engine')!r} draws each row as one "
+                   f"video clip, so single frames cannot be redrawn. Submit "
+                   f"a new job with a different seed to re-render the row.",
+            headers={"X-Error-Kind": "not_redrawable"})
     known = set(pspec.get("actions") or [])
     bad = [f"{f.action}/{f.direction}/{f.frame}" for f in spec.frames
            if (known and f.action not in known)
@@ -1482,9 +1509,14 @@ def action_catalog():
         # Empty directions is a valid request, not an error. Named here so the
         # UI can say what it will build rather than guessing.
         "default_direction": "s",
-        # The model the sheet lane runs. Not a choice, which is exactly why
-        # it has to be stated somewhere a user can see it.
+        # The DEFAULT lane's model, stated where a user can see it. Other
+        # renderers are opt-in per job via `engine` (see "engines" below).
         "engine": _sheet_engine(),
+        # Every renderer a job may name in `engine`, whether it can run on
+        # this box now, and why not. The default stays "diffusers" whatever
+        # this lists; a caller opts in by sending the name.
+        "engines": engines.catalog(),
+        "default_engine": DEFAULT_ENGINE,
         # What POST /api/jobs/{id}/redraw will and will not do.
         "redraw": _redraw_capabilities(),
     }

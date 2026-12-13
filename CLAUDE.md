@@ -44,6 +44,7 @@ here.** `.ai/project-context.md` remains the authority on current state.
 | C: is full again; what actually fills it; why compacting is not the fix | `.ai/decisions/0018`, `compact-wsl.md` |
 | Why a sprite looks nothing like its concept; the 48x64 cell | `.ai/decisions/0019`, `scripts/cell-size-cost.py` |
 | Why Nunchaku INT4 cannot run the conveyor; what a faster runtime would need | `.ai/decisions/0020` |
+| The opt-in action-frame engines `pose-skeleton`, `anypose`, `wan-animate` (`engine` on `/api/jobs`); what was measured | `src/sprite_generator/pose_engines.py`, `.ai/specs/something2-provider/contract.md` (`engine`), `scripts/probe-pose-skeleton.py` |
 
 Read the decision before changing anything it covers. They are long because they
 record measurements; several correct an earlier claim *in the same document*, so

@@ -386,8 +386,10 @@ def stage_turnaround_encode(a):
                    # atlas echo and every later redraw use the size these
                    # cells were drawn at, whatever the default becomes.
                    # None on the HQ lane, which sizes its own references.
+                   # The pose and video engines draw their turnaround on the
+                   # diffusers lane too, so they record it the same way.
                    "ref_size": ((a.ref_size or engines.REF_SIZE)
-                                if a.engine == "diffusers" else None)},
+                                if a.engine != "comfyui-hq" else None)},
                   f, indent=2)
     log.info("encoded %d direction prompt(s)%s", len(cells),
              f" (steps={a.steps}, cfg={a.cfg})"
@@ -686,6 +688,49 @@ def _action_cell(qwen_edit, views, act, d, f_i, pose):
     }
 
 
+def _cell_for(cfg, qwen_edit, views, act, d, f_i, pose):
+    """The action cell for THIS sheet's engine.
+
+    Pose-engine cells (anypose, pose-skeleton) carry two images (padded view
+    + skeleton) and their own prompt; every other engine uses _action_cell
+    unchanged. ONE function, called by encode, denoise and both redraw paths,
+    because an embedding belongs to the (prompt, image) pair and the stages
+    are separate processes - building the cell two ways would pair
+    embeddings with the wrong images.
+    """
+    if cfg.get("engine") in ("anypose", "pose-skeleton"):
+        import pose_engines
+        return pose_engines.anypose_cell(qwen_edit, views, act, d, f_i, pose,
+                                         _action_cell)
+    return _action_cell(qwen_edit, views, act, d, f_i, pose)
+
+
+def _extra_loras(cfg):
+    if cfg.get("engine") in ("anypose", "pose-skeleton"):
+        import pose_engines
+        return pose_engines.anypose_loras(cfg["engine"]) or None
+    return None
+
+
+def _wan_clips(cfg, plan, views):
+    """One clip per (action, rendered direction): {key, image, seed, loop}."""
+    import pose_engines
+    seen, clips = set(), []
+    for act, d, _f, _p in plan:
+        if (act, d) in seen:
+            continue
+        seen.add((act, d))
+        key = f"{act}|{d}"
+        clips.append({"key": key, "action": act, "direction": d,
+                      "image": pose_engines.pad_view(
+                          views[d], pose_engines.WAN_VIEW_SCALE),
+                      "seed": _cell_seed(cfg["seed"], key, 0),
+                      "loop": not action_lib.one_shot(act),
+                      "prompt": pose_engines.wan_prompt(
+                          act, action_lib.family(d))})
+    return clips
+
+
 def stage_actions(a):
     import qwen_edit
 
@@ -717,12 +762,29 @@ def stage_actions(a):
         log.info("body plan: %s", a.body_plan)
     plan = _action_plan({**cfg, "actions": actions}, frames=a.frames,
                         directions=render)
-    cells = [_action_cell(qwen_edit, views, act, d, f_i, pose)
-             for act, d, f_i, pose in plan]
-
     import torch
-    log.info("actions: %d cell(s)", len(cells))
-    torch.save(qwen_edit.encode_cells(cells), _embeds_path(a.work, "act"))
+    if cfg.get("engine") == "wan-animate":
+        # No Qwen encode at all: every cell comes out of a clip. The Wan
+        # text encoder runs HERE, in its own process, for the same reason
+        # every other encode does - it must be gone before a 14B expert loads.
+        import pose_engines
+        clips = _wan_clips(cfg, plan, views)
+        log.info("actions (wan-animate): %d clip(s) for %d cell(s)",
+                 len(clips), len(plan))
+        torch.save(pose_engines.wan_encode({c["key"]: c["prompt"]
+                                            for c in clips}),
+                   _embeds_path(a.work, "wan"))
+        cells = clips
+    else:
+        cells = [_cell_for(cfg, qwen_edit, views, act, d, f_i, pose)
+                 for act, d, f_i, pose in plan]
+        log.info("actions: %d cell(s)", len(cells))
+        if cfg.get("engine") in ("anypose", "pose-skeleton"):
+            n_skel = sum(c.get("pose_source") == "skeleton" for c in cells)
+            log.info("%s: %d cell(s) posed by skeleton, %d by text "
+                     "(no skeleton authored for that action and view)",
+                     cfg["engine"], n_skel, len(cells) - n_skel)
+        torch.save(qwen_edit.encode_cells(cells), _embeds_path(a.work, "act"))
 
     # Record the count the library ACTUALLY supplied, not the count requested.
     # cfg is what every later stage and the atlas read; storing the request
@@ -783,6 +845,9 @@ def stage_actions_denoise(a):
     # This dedupes the RENDER, not the sheet: every frame still gets its own
     # file and the grid still has its full width. A repeated frame is a copy
     # rather than a recomputation.
+    if cfg.get("engine") == "wan-animate":
+        return _actions_denoise_wan(a, cfg, plan, views)
+
     groups = {}
     for act, d, f_i, pose in plan:
         groups.setdefault((d, pose), []).append((act, d, f_i))
@@ -796,7 +861,7 @@ def stage_actions_denoise(a):
         # (prompt, IMAGE) pair - pairing the encode stage's mirrored embedding
         # with an unmirrored image here would silently denoise against the
         # wrong conditioning.
-        work.append((_action_cell(qwen_edit, views, act, d, f_i, pose),
+        work.append((_cell_for(cfg, qwen_edit, views, act, d, f_i, pose),
                      members))
 
     cells = [c for c, _ in work]
@@ -821,7 +886,7 @@ def stage_actions_denoise(a):
             size=cfg["size"], with_angles=True, angles_scale=a.angles_scale,
             steps=_sampling(cfg)[0], cfg_scale=_sampling(cfg)[1],
             gguf_file=_quant_file(cfg),
-            ref_size=_ref_size(cfg))
+            ref_size=_ref_size(cfg), extra_loras=_extra_loras(cfg))
 
     # No flip here: _action_cell does not mirror. compose flips whole rows.
     scores = _load_scores(a.work, cfg)
@@ -848,6 +913,47 @@ def stage_actions_denoise(a):
     # `denoised N/M` is what job_runner parses for the progress bar; the
     # redraw stages print their own, so nothing here has to change for the
     # percentage to keep moving.
+
+
+def _actions_denoise_wan(a, cfg, plan, views):
+    """engine=wan-animate: render one clip per row, sample it into cells,
+    then score and save them exactly as the Qwen lanes do."""
+    import torch
+
+    import pose_engines
+    import sheet_qc
+
+    clips = _wan_clips(cfg, plan, views)
+    frames = pose_engines.wan_render(
+        clips, torch.load(_embeds_path(a.work, "wan")), size=cfg["size"])
+    scores = _load_scores(a.work, cfg)
+    refs = _references(a.work, cfg)
+    per_row = {}
+    for act, d, f_i, _ in plan:
+        per_row.setdefault((act, d), []).append(f_i)
+    written = 0
+    for (act, d), idxs in per_row.items():
+        clip = frames[f"{act}|{d}"]
+        picks = pose_engines.pick_frames(len(clip), len(idxs), act,
+                                         action_lib.one_shot(act))
+        for f_i, ci in zip(sorted(idxs), picks):
+            img = clip[ci].convert("RGB")
+            metrics, cut = sheet_qc.analyse(img, refs.get(d))
+            img.save(_raw_path(a.work, act, d, f_i))
+            cut.save(_cut_path(a.work, act, d, f_i))
+            _record(scores, act, d, f_i, attempt=0, seed=cfg["seed"],
+                    metrics=metrics)
+            written += 1
+        # Keep the whole clip: it is the only record of what the sampled
+        # frames were cut from, and a second sampling needs no GPU.
+        os.makedirs(os.path.join(a.work, "clips"), exist_ok=True)
+        clip[0].save(os.path.join(a.work, "clips", f"{act}_{d}.webp"),
+                     save_all=True, append_images=clip[1:], duration=62,
+                     loop=0)
+    _save_scores(a.work, scores)
+    log.info("wan-animate: wrote %d cell(s) from %d clip(s); %d flagged %s",
+             written, len(clips), len(_failing(scores)),
+             _by_check(scores) or "")
 
 
 def _redraw_targets(scores, cfg, whole_rows: bool):
@@ -952,10 +1058,13 @@ def _explicit_cells(qwen_edit, work, cfg, plan):
              for d in (cfg.get("render_directions") or cfg["directions"])}
     cells = []
     for p in plan:
-        c = _action_cell(qwen_edit, views, p["action"], p["direction"],
-                         p["frame"], p["pose"])
-        c["image"] = _context_images(work, cfg, p["action"], p["direction"],
-                                     p["frame"], views)
+        c = _cell_for(cfg, qwen_edit, views, p["action"], p["direction"],
+                      p["frame"], p["pose"])
+        # A pose-engine cell's images ARE its pose; neighbour context would
+        # replace the skeleton. Every other engine is unchanged.
+        if cfg.get("engine") not in ("anypose", "pose-skeleton"):
+            c["image"] = _context_images(work, cfg, p["action"],
+                                         p["direction"], p["frame"], views)
         c["seed"] = p["seed"]
         cells.append(c)
     return cells
@@ -983,6 +1092,10 @@ def stage_explicit_encode(a):
     with open(a.frames_json) as f:
         wanted = json.load(f)
 
+    if cfg.get("engine") == "wan-animate":
+        raise SystemExit("engine wan-animate draws each row as one video "
+                         "clip; single frames cannot be redrawn. Submit a "
+                         "new job (new seed) to re-render the row.")
     plan = _explicit_plan(a.work, cfg, _load_scores(a.work, cfg), wanted)
     if not plan:
         raise SystemExit("no redrawable frames in the request")
@@ -1029,7 +1142,7 @@ def stage_explicit_denoise(a):
             angles_scale=a.angles_scale,
             steps=_sampling(cfg)[0], cfg_scale=_sampling(cfg)[1],
             gguf_file=_quant_file(cfg),
-            ref_size=_ref_size(cfg))
+            ref_size=_ref_size(cfg), extra_loras=_extra_loras(cfg))
 
     for c in cells:
         act, d, f_i = c["action"], c["direction"], c["frame"]
@@ -1091,6 +1204,14 @@ def stage_actions_redraw(a):
         cfg = json.load(f)
     scores = _load_scores(a.work, cfg)
 
+    if cfg.get("engine") == "wan-animate":
+        # Scored, reported in the atlas, never re-rolled: a cell is one frame
+        # of a clip and re-rendering it alone would break the row it came from.
+        log.info("redraw round %d: skipped - wan-animate rows are clips "
+                 "(%d frame(s) flagged, reported in the atlas)", a.round,
+                 len(_failing(scores)))
+        return
+
     targets = _redraw_targets(scores, cfg, whole_rows=a.whole_rows)
     if not targets:
         log.info("redraw round %d: nothing failing, skipping", a.round)
@@ -1131,7 +1252,7 @@ def stage_actions_redraw(a):
                 (act, d), _cell_seed(cfg["seed"], f"{act}|{d}", a.round))
         else:
             seed = _cell_seed(cfg["seed"], key, a.round)
-        c = _action_cell(qwen_edit, views, act, d, f_i, poses[f_i])
+        c = _cell_for(cfg, qwen_edit, views, act, d, f_i, poses[f_i])
         c["seed"] = seed
         cells.append(c)
 
@@ -1150,7 +1271,7 @@ def stage_actions_redraw(a):
             with_angles=True, angles_scale=a.angles_scale,
             steps=_sampling(cfg)[0], cfg_scale=_sampling(cfg)[1],
             gguf_file=_quant_file(cfg),
-            ref_size=_ref_size(cfg))
+            ref_size=_ref_size(cfg), extra_loras=_extra_loras(cfg))
 
     kept = 0
     for c in cells:
@@ -1276,7 +1397,7 @@ def stage_compose(a):
     _q = cfg.get("quant")
     prov = engines.provenance(
         eng, steps=_s, cfg=_c, body_plan=cfg.get("body_plan"),
-        ref_size=(_ref_size(cfg) if eng == "diffusers" else None),
+        ref_size=(_ref_size(cfg) if eng != "comfyui-hq" else None),
         model_file=(_quant_file(cfg, eng) or None),
         precision=(engines.QUANTS[_q]["precision"] if _q else None),
         loras=([{"name": engines.HQ_ANGLES_LORA,
@@ -1368,7 +1489,8 @@ def main():
     # Defaults to the fast lane, so every existing invocation - the Makefile
     # targets, the probes, a hand-run stage - behaves exactly as before.
     te.add_argument("--engine", default="diffusers",
-                    choices=["diffusers", "comfyui-hq"],
+                    choices=["diffusers", "comfyui-hq", "anypose",
+                             "pose-skeleton", "wan-animate"],
                     help="which renderer draws this sheet; recorded in "
                          "config.json and read by every later stage")
     te.add_argument("--steps", type=int, default=None,
