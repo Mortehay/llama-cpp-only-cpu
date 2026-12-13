@@ -34,7 +34,7 @@ CORE_SERVICES := db redis sprite-generator sprite-worker
 DB_PASSWORD ?= password
 DB_URL=postgresql://postgres:$(DB_PASSWORD)@127.0.0.1:5432/postgres
 
-.PHONY: setup-gpu host-dirs turnaround3d gpu-health lan-check lan-expose test-model-gateway test-text-contract test-transparency-rewrite test-all dev build stop clean logs shell up down recreate rebuild rebuild-clean rebuild-app download sync-models models gpu-check env warm smoke test-flow require-gpu fetch-qwen turnaround pixelate check-sprite smoke-sheet sheet8 audit-refs audit-sheets audit-refs-apply key-checkerboard test-train-prep recover-cells test-split-sheets test-apply-verdicts audit-cells test-audit-mirrors-cutout test-pedestal-guard test-auth-scopes api-key test-audio-paths test-audio test-spec-fields recover-entity-refs test-maps check-artifacts test-isolate-mirrors-tasks register-entity-cutouts test-register-cutouts provision test-models-manifest models-warn compact-wsl compact-wsl-dry test-gpu-claim gpu-run test-ref-size test-one-shot test-vfx test-asset-cleanup
+.PHONY: setup-gpu host-dirs turnaround3d gpu-health lan-check lan-expose test-model-gateway test-text-contract test-transparency-rewrite test-all dev build stop clean logs shell up down recreate rebuild rebuild-clean rebuild-app download sync-models models gpu-check env warm smoke test-flow require-gpu fetch-qwen turnaround pixelate check-sprite smoke-sheet sheet8 audit-refs audit-sheets audit-refs-apply key-checkerboard test-train-prep recover-cells test-split-sheets test-apply-verdicts audit-cells test-audit-mirrors-cutout test-pedestal-guard test-auth-scopes api-key browser-key test-audio-paths test-audio test-spec-fields recover-entity-refs test-maps check-artifacts test-isolate-mirrors-tasks register-entity-cutouts test-register-cutouts provision test-models-manifest models-warn compact-wsl compact-wsl-dry test-gpu-claim gpu-run test-ref-size test-one-shot test-vfx test-asset-cleanup
 
 # Create compose/develop/.env from the example if it is missing. Every target
 # below passes --env-file, and compose aborts outright when the file is absent.
@@ -773,6 +773,20 @@ test-text-contract:
 api-key:
 	@ENV_FILE=$(ENV_FILE) NAME="$(NAME)" SCOPES="$(SCOPES)" FRESH="$(FRESH)" \
 		bash scripts/api-key.sh
+
+# Mint an ADMIN key for the web UI and print it, to paste into Settings & API ->
+# "This browser's token" -> Save. This is the way back in when the browser's
+# token was revoked or lost: the UI's own Generate button needs a working admin
+# token, so the first one has to come from outside the browser. Out-of-band via
+# mint-key.py inside the container (DB access is the trust boundary). The secret
+# is hashed server-side and shown only this once. NAME optional (default browser).
+browser-key:
+	@docker exec sprite_generator python /app/scripts/mint-key.py \
+		--name "$(or $(NAME),browser)" --scopes read,generate,admin --quiet \
+		| { read -r t; case "$$t" in sk_*) ;; *) echo "mint-key.py did not return a token" >&2; exit 1;; esac; \
+		    echo "$$t"; \
+		    echo "Paste into Settings & API -> This browser's token -> Save, then reload." >&2; \
+		    echo "Revoke old browser keys there once it works." >&2; }
 
 # audio names come from callers; a raw join once wrote anywhere the worker can.
 test-audio-paths:

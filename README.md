@@ -191,10 +191,17 @@ make provision
 # 6. Build the rest and start.
 make build
 
-# 7. Mint an API key. Auth enforcement is ON, so until you do this every
+# 7. Mint API keys. Auth enforcement is ON, so until you do this every
 #    route answers 401 — including plain <img src="/api/jobs/.../sheet">.
-make api-key
+make api-key       # the scripts' key, written to .env as SPRITE_API_KEY
+make browser-key   # an admin key for the web UI, printed once
 ```
+
+`make browser-key` prints a token: paste it into **Settings & API → This
+browser's token → Save** and reload. It is also the fix whenever the UI shows
+**"Invalid or revoked token"** — the UI's own *Generate* button needs a working
+admin token, so it cannot recover a revoked one. `SPRITE_API_TOKEN` in `.env`
+is a legacy shared secret and is **not** what the UI wants; leave it empty.
 
 Then open **http://localhost:8001**.
 
@@ -244,7 +251,7 @@ needs 56.4 GB for the required tier, or 103 GB for every optional feature, and t
 | Model weights | `make provision` | Declared in `models.toml` |
 | Trained LoRAs (`/models/loras`) | **nothing** | Trained locally. Copy by hand or retrain — see below |
 | Postgres history | **nothing** | A fresh deploy starts empty. That is fine |
-| API keys | `make api-key` | Enforcement is on; mint one per machine |
+| API keys | `make api-key`, `make browser-key` | Enforcement is on; mint one per machine (keys are hashed, so they cannot be copied) |
 
 ### The sequence
 
@@ -646,6 +653,7 @@ Notes:
 | `make logs` | Tail a service (`SERVICE_NAME=sprite-generator make logs`) |
 | `make download repo=<hf-repo> file=<f>` | Ad-hoc fetch into the running stack. Prints the `models.toml` stanza to add — it does **not** declare the model for you |
 | `make api-key` | Mint a bearer key. Auth enforcement is **on**; a fresh deploy needs this |
+| `make browser-key` | Mint an admin key for the web UI and print it (paste into Settings & API → Save). Fixes "Invalid or revoked token"; `NAME=` optional |
 | `make warm` | Preload models into VRAM out-of-band (avoids request timeouts) |
 | `make smoke` | Verify GPU, model discovery and a txt2img round-trip |
 | `make test-flow` | Verify the full core -> spritesheet workflow |
