@@ -54,6 +54,56 @@ host**, so run it between builds.
 
 `make gpu-check` confirms access from inside a container at any time.
 
+### Keep unattended-upgrades away from the driver
+
+Ubuntu's unattended-upgrades will update the NVIDIA driver while the machine
+is running. That breaks the GPU until the next reboot. It happened on
+2026-12-13: an upgrade at 13:25 replaced the 595.99.02 libraries with 595.112
+while the 595.99.02 kernel module stayed loaded. Containers already running
+kept working. The next `make up` failed with:
+
+```
+failed to fulfil mount request: open /run/nvidia-persistenced/socket: no such file or directory
+```
+
+The upgrade breaks three things at once:
+
+- **The driver libraries no longer match the loaded kernel module.**
+  `nvidia-smi` prints `Driver/library version mismatch`.
+- **The persistence daemon is stopped.** The upgrade stops
+  `nvidia-persistenced`, so its socket no longer exists.
+- **Docker's GPU file list is out of date.** `/var/run/cdi/nvidia.yaml` still
+  names that socket and the deleted 595.99.02 library paths.
+  `nvidia-cdi-refresh` is supposed to rebuild the file, but it runs
+  `nvidia-smi` first, and that fails on the mismatch.
+
+**To recover, reboot, then run `make up`.** At boot the new kernel module
+loads, the daemon starts, and `nvidia-cdi-refresh` rebuilds the spec before
+dockerd starts. To check the rebuild worked:
+
+```bash
+nvidia-smi                                         # shows the new version
+grep -c <new-version> /var/run/cdi/nvidia.yaml     # above 0
+```
+
+If the count is 0, rebuild the spec by hand:
+
+```bash
+sudo nvidia-ctk cdi generate --output=/var/run/cdi/nvidia.yaml
+```
+
+**To prevent it,** stop unattended-upgrades from touching the driver. Add
+these lines inside the `Unattended-Upgrade::Package-Blacklist { ... };` block
+of `/etc/apt/apt.conf.d/50unattended-upgrades`:
+
+```
+    "nvidia-";
+    "libnvidia-";
+```
+
+Then upgrade the driver yourself with `sudo apt upgrade`, between builds, and
+reboot straight after.
+
 ## 3. Configure `.env`
 
 ```bash
@@ -277,6 +327,7 @@ docker compose -f compose/develop/docker-compose.yml -f compose/develop/docker-c
 |---|---|---|
 | `could not select device driver "nvidia"` | no container toolkit | `make setup-gpu` |
 | `make up`: "Docker has no 'nvidia' runtime" | same, caught early | `make setup-gpu` |
+| `make up`: `open /run/nvidia-persistenced/socket: no such file or directory`; `nvidia-smi`: `Driver/library version mismatch` | unattended-upgrades updated the driver while the machine was running | reboot, then `make up`; to prevent it, see section 2 |
 | `read-only file system` at `/models-hq/unet/gguf` | `COMFY_MODELS_DIR` unset or missing `unet/gguf` | set it in `.env`, re-run `make up` |
 | `host-dirs`: "Not writable by ..." | dockerd created the dir as root | `sudo chown -R "$USER": <dir>` |
 | `permission denied` on `/var/run/docker.sock` | user not in the `docker` group | `usermod -aG docker`, then re-login |
