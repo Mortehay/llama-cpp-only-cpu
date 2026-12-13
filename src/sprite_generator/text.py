@@ -335,7 +335,7 @@ ENTITY_THEMES = [
     "a pirate harbour", "an elven grove", "a farmland village", "a sunken temple",
 ]
 
-ENTITY_SCHEMA = {
+PROMPT_SCHEMA = {
     "type": "object",
     "properties": {"prompt": {"type": "string", "minLength": 3, "maxLength": 400}},
     "required": ["prompt"],
@@ -343,14 +343,8 @@ ENTITY_SCHEMA = {
 }
 
 
-@router.post("/api/entity-prompt")
-async def entity_prompt(request: Request, authorization: str | None = Header(default=None)):
-    """{idea?, kind?, model?} -> {prompt, model}. Uses the brain; no image GPU work.
-
-    An empty or missing idea invents a random entity of `kind`.
-
-    Busy/switching behaves like /api/text: 503/409 with Retry-After at once.
-    """
+async def _prompt_request(request: Request, authorization: str | None) -> tuple:
+    """(principal, body, idea, brain) for the prompt writers; 422 on bad input."""
     principal = auth.require(authorization, "generate")
     try:
         body = await request.json()
@@ -359,21 +353,52 @@ async def entity_prompt(request: Request, authorization: str | None = Header(def
     if not isinstance(body, dict):
         raise HTTPException(status_code=422, detail="body must be a JSON object")
     idea = body.get("idea") or ""
-    kind = body.get("kind") or "auto"
     brain = body.get("model")
     if not isinstance(idea, str):
         raise HTTPException(status_code=422, detail="idea must be a string")
     if len(idea) > 1000:
         raise HTTPException(status_code=422, detail="idea over 1000 characters")
+    if brain is not None and not isinstance(brain, str):
+        raise HTTPException(status_code=422, detail="model must be a string")
+    return principal, body, idea.strip(), brain
+
+
+async def _write_prompt(request: Request, principal, *, user: str, system: str,
+                        temperature: float, brain: str | None, route: str) -> dict:
+    """Run one prompt-writer request. CPU brain unless a GPU brain is named."""
+    caller = generations.describe_caller(principal, request)
+    from starlette.concurrency import run_in_threadpool
+    kw = dict(prompt=user, system=system, schema=PROMPT_SCHEMA,
+              temperature=temperature, max_tokens=300, caller=caller, route=route)
+    try:
+        if brain:
+            # An explicit GPU brain: the gated path, refused while the card is busy.
+            res = await run_in_threadpool(run_text, brain=brain, **kw)
+        else:
+            # Default: the CPU brain, so a prompt never waits for a GPU job.
+            res = await run_in_threadpool(run_text_cpu, **kw)
+    except TextRefused as e:
+        raise e.http()
+    out = (res.get("json") or {}).get("prompt") or res.get("text") or ""
+    out = " ".join(out.split()).strip().strip('"')
+    if not out:
+        raise HTTPException(status_code=502, detail="the brain returned an empty prompt")
+    return {"prompt": out, "model": res.get("model")}
+
+
+@router.post("/api/entity-prompt")
+async def entity_prompt(request: Request, authorization: str | None = Header(default=None)):
+    """{idea?, kind?, model?} -> {prompt, model, kind}. CPU brain by default.
+
+    An empty or missing idea invents a random entity of `kind`.
+    """
+    principal, body, idea, brain = await _prompt_request(request, authorization)
+    kind = body.get("kind") or "auto"
     if kind not in ENTITY_KINDS:
         raise HTTPException(status_code=422,
                             detail=f"kind must be one of {', '.join(ENTITY_KINDS)}")
-    if brain is not None and not isinstance(brain, str):
-        raise HTTPException(status_code=422, detail="model must be a string")
-
-    if idea.strip():
-        task = f"Idea: {idea.strip()}"
-        temperature = 0.8
+    if idea:
+        task, temperature = f"Idea: {idea}", 0.8
     else:
         theme = random.choice(ENTITY_THEMES)
         task = (f"No idea was given: invent an original, specific entity that "
@@ -382,25 +407,52 @@ async def entity_prompt(request: Request, authorization: str | None = Header(def
         temperature = 1.0
     user = (f"Entity type: {ENTITY_KINDS[kind]}\n{task}\n\n"
             'Reply with JSON: {"prompt": "..."}')
-    caller = generations.describe_caller(principal, request)
-    from starlette.concurrency import run_in_threadpool
-    try:
-        if brain:
-            # An explicit GPU brain: the gated path, refused while the card is busy.
-            res = await run_in_threadpool(
-                run_text, prompt=user, system=ENTITY_SYSTEM, schema=ENTITY_SCHEMA,
-                temperature=temperature, max_tokens=300, brain=brain, caller=caller,
-                route="/api/entity-prompt")
-        else:
-            # Default: the CPU brain, so a prompt never waits for a sheet build.
-            res = await run_in_threadpool(
-                run_text_cpu, prompt=user, system=ENTITY_SYSTEM, schema=ENTITY_SCHEMA,
-                temperature=temperature, max_tokens=300, caller=caller,
-                route="/api/entity-prompt")
-    except TextRefused as e:
-        raise e.http()
-    out = (res.get("json") or {}).get("prompt") or res.get("text") or ""
-    out = " ".join(out.split()).strip().strip('"')
-    if not out:
-        raise HTTPException(status_code=502, detail="the brain returned an empty prompt")
-    return {"prompt": out, "model": res.get("model"), "kind": kind}
+    res = await _write_prompt(request, principal, user=user, system=ENTITY_SYSTEM,
+                              temperature=temperature, brain=brain,
+                              route="/api/entity-prompt")
+    return {**res, "kind": kind}
+
+
+# --- Tile prompt writer (Tiles tab) -------------------------------------------
+#
+# A tile prompt is a MATERIAL, not a subject. tasks.generate_tile appends
+# "seamless tiling ground texture, top-down view, pixel art, flat lighting..."
+# itself, so the brain writes only what the ground is made of. Objects on the
+# ground (a tree, a rock) break the tessellation: every tile repeats them.
+
+TILE_SYSTEM = """You write the material description for a seamless top-down ground tile in a medieval fantasy pixel-art RPG. The texture fills the whole tile and repeats edge to edge.
+
+Rules:
+- Comma-separated phrases, 5 to 20 words, one line.
+- Start with the ground material (grass, cobblestone, sand, mud, snow, planks, lava rock...), then its colours, and small surface detail spread evenly (pebbles, cracks, moss, fallen leaves, puddles).
+- Small detail only: nothing large or single that would repeat visibly - no trees, boulders, buildings, characters, paths, or borders.
+- Describe only what IS there. Never write negations ("no", "without", "not").
+- Never mention view, angle, perspective, lighting, shadows, tiling, seamless, texture, or "pixel art" - those are added automatically."""
+
+TILE_THEMES = [
+    "a misty swamp", "a scorching desert", "the frozen north", "an ancient crypt",
+    "a deep enchanted forest", "a volcanic wasteland", "a coastal beach",
+    "a royal castle courtyard", "a dwarven mine", "a farmland village",
+    "a haunted graveyard", "a mountain pass", "an elven grove", "a market town street",
+    "a sunken temple", "autumn woods",
+]
+
+
+@router.post("/api/tile-prompt")
+async def tile_prompt(request: Request, authorization: str | None = Header(default=None)):
+    """{idea?, model?} -> {prompt, model}. CPU brain by default.
+
+    An empty or missing idea invents a random ground material.
+    """
+    principal, _, idea, brain = await _prompt_request(request, authorization)
+    if idea:
+        task, temperature = f"Idea: {idea}", 0.8
+    else:
+        theme = random.choice(TILE_THEMES)
+        task = (f"No idea was given: invent a specific ground surface found in "
+                f"{theme}. Avoid plain green grass.")
+        temperature = 1.0
+    user = f"{task}\n\nReply with JSON: {{\"prompt\": \"...\"}}"
+    return await _write_prompt(request, principal, user=user, system=TILE_SYSTEM,
+                               temperature=temperature, brain=brain,
+                               route="/api/tile-prompt")

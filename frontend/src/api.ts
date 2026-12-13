@@ -1435,6 +1435,12 @@ export const textApi = {
       method: 'POST',
       body: JSON.stringify({ idea, kind }),
     }),
+  /** The brain writes a ground-tile material from a rough idea (CPU brain). */
+  tilePrompt: (idea: string) =>
+    request<{ prompt: string; model: string }>('/api/tile-prompt', {
+      method: 'POST',
+      body: JSON.stringify({ idea }),
+    }),
 }
 
 export type EntityKind = 'auto' | 'character' | 'creature' | 'prop' | 'item'

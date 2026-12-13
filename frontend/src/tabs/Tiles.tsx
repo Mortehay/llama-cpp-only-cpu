@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
-import { api, deferredReason, isGguf, type Job } from '../api'
+import { api, deferredReason, isGguf, textApi, type Job } from '../api'
+import PromptWriter from '../components/PromptWriter'
 import { useAsync, useAuthedObjectUrl, usePoll } from '../hooks'
 
 /**
@@ -96,6 +97,13 @@ export default function Tiles() {
 
         {error && <div className="note err">{error}</div>}
         {info && <div className="note info">{info}</div>}
+
+        <PromptWriter
+          id="tile"
+          placeholder="mossy cobblestone, swamp mud… or leave empty for a random one"
+          write={(idea) => textApi.tilePrompt(idea)}
+          onPrompt={setPrompt}
+        />
 
         <label htmlFor="tile-prompt">Material</label>
         <input

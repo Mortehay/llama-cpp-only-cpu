@@ -1,9 +1,18 @@
 import { useEffect, useRef, useState } from 'react'
 import { api, imageUrl, textApi, type EntityKind } from '../api'
+import PromptWriter from '../components/PromptWriter'
 import { useAsync, useDebounced, usePoll } from '../hooks'
 import TaskQueue from '../components/TaskQueue'
 import EditPanel from '../components/EditPanel'
 import CropModal from '../components/CropModal'
+
+const ENTITY_KINDS = [
+  ['auto', 'Auto'],
+  ['character', 'Character'],
+  ['creature', 'Creature'],
+  ['prop', 'Prop (tree, barrel…)'],
+  ['item', 'Item'],
+] as const
 
 /** Thumbnails per page. The server caps a page at 200. */
 const PAGE = 24
@@ -28,10 +37,6 @@ export default function CoreGenerator() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [status, setStatus] = useState<string | null>(null)
-  // LLM prompt writer: a rough idea in, a full entity prompt out.
-  const [idea, setIdea] = useState('')
-  const [kind, setKind] = useState<EntityKind>('auto')
-  const [writing, setWriting] = useState(false)
   const [cropping, setCropping] = useState<{ id: number; url: string } | null>(null)
 
   // The list used to be whatever the server's hard-coded LIMIT 24 returned, so
@@ -80,22 +85,6 @@ export default function CoreGenerator() {
     }
   }, [total, busy])
 
-  async function writePrompt() {
-    setWriting(true)
-    setError(null)
-    setStatus('Writing on the CPU (does not wait for the GPU) - ~10-30 s, longer on the first call.')
-    try {
-      const r = await textApi.entityPrompt(idea.trim(), kind)
-      setPrompt(r.prompt)
-      setStatus(`Prompt written by ${r.model}. Edit it if you like, then generate.`)
-    } catch (e) {
-      setStatus(null)
-      setError(e instanceof Error ? e.message : String(e))
-    } finally {
-      setWriting(false)
-    }
-  }
-
   async function generate() {
     setBusy(true)
     setError(null)
@@ -136,43 +125,13 @@ export default function CoreGenerator() {
         {error && <div className="note err">{error}</div>}
         {status && <div className="note info">{status}</div>}
 
-        <div className="row tight">
-          <div style={{ flex: '3 1 260px' }}>
-            <label htmlFor="idea">Idea (the LLM writes the prompt; empty = random)</label>
-            <input
-              id="idea"
-              type="text"
-              value={idea}
-              onChange={(e) => setIdea(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !writing) void writePrompt()
-              }}
-              placeholder="old mossy barrel, fire salamander… or leave empty for a random one"
-            />
-          </div>
-          <div style={{ flex: '1 1 140px' }}>
-            <label htmlFor="kind">Kind</label>
-            <select id="kind" value={kind} onChange={(e) => setKind(e.target.value as EntityKind)}>
-              <option value="auto">Auto</option>
-              <option value="character">Character</option>
-              <option value="creature">Creature</option>
-              <option value="prop">Prop (tree, barrel…)</option>
-              <option value="item">Item</option>
-            </select>
-          </div>
-          <div style={{ flex: '0 0 auto', alignSelf: 'flex-end' }}>
-            <button
-              className="btn ghost"
-              disabled={writing}
-              onClick={() => void writePrompt()}
-              title={idea.trim() ? undefined : 'No idea given: the LLM invents a random entity of the chosen kind'}
-            >
-              {writing ? 'Writing…' : idea.trim() ? '✨ Generate prompt' : '🎲 Random prompt'}
-            </button>
-          </div>
-        </div>
-
-        <div className="spacer" />
+        <PromptWriter
+          id="core"
+          placeholder="old mossy barrel, fire salamander… or leave empty for a random one"
+          kinds={ENTITY_KINDS}
+          write={(idea, kind) => textApi.entityPrompt(idea, kind as EntityKind)}
+          onPrompt={setPrompt}
+        />
 
         <label htmlFor="prompt">Prompt</label>
         <textarea
